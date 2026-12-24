@@ -12,7 +12,7 @@ class AgentConfig:
     temperature: float = 0.0
     repeat_penalty: float = 1.15
     max_tokens: int = 2048
-    context_limit: int = 16384
+    context_limit: int = 65536
     request_timeout_s: float = 300.0
 
     # Agent behavior

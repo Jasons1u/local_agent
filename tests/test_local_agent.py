@@ -211,6 +211,95 @@ class TestLocalAgent(unittest.TestCase):
         self.assertEqual(len(tasks), 2)
         self.assertEqual(tasks[0]["prompt"], "Task 0")
 
+    def test_sse_stream_reassembly(self):
+        from local_agent.client import LocalLLMClient
+
+        client = LocalLLMClient(self.cfg)
+        sse_lines = [
+            'data: {"choices":[{"delta":{"reasoning_content":"think "}}]}',
+            'data: {"choices":[{"delta":{"reasoning_content":"step"}}]}',
+            'data: {"choices":[{"delta":{"content":"Hel"}}]}',
+            'data: {"choices":[{"delta":{"content":"lo"}}]}',
+            'data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"tc1","function":{"name":"ba","arguments":"{\\"com"}}]}}]}',
+            'data: {"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"name":"sh","arguments":"mand\\":\\"ls\\"}"}}]}}]}',
+            'data: {"timings":{"predicted_per_second":4.5}}',
+            "data: [DONE]",
+        ]
+        client._iter_sse = lambda body, headers, cb: [cb(ln) for ln in sse_lines]
+        events = []
+        resp = client.chat_stream([{"role": "user", "content": "hi"}], on_event=lambda k, t: events.append((k, t)))
+        msg = resp["choices"][0]["message"]
+        self.assertEqual(msg["reasoning_content"], "think step")
+        self.assertEqual(msg["content"], "Hello")
+        self.assertEqual(msg["tool_calls"][0]["function"]["name"], "bash")
+        self.assertEqual(json.loads(msg["tool_calls"][0]["function"]["arguments"]), {"command": "ls"})
+        self.assertEqual(resp["local_stats"]["gen_tps"], 4.5)
+        self.assertIn(("reasoning_delta", "think "), events)
+        self.assertIn(("content_delta", "Hel"), events)
+
+    def test_cli_history_completer_and_diff_color(self):
+        from local_agent.cli import _Style, _colorize_diff, _completer, _format_user_history
+
+        hist = _format_user_history([
+            {"role": "system", "content": "sys"},
+            {"role": "user", "content": "first task"},
+            {"role": "assistant", "content": "ok"},
+            {"role": "user", "content": "second\ntask"},
+        ])
+        self.assertIn("1. first task", hist)
+        self.assertIn("2. second task", hist)
+        self.assertEqual(_completer("/hi", 0, self.ws), "/history")
+        with open(os.path.join(self.ws, "sample_file.py"), "w", encoding="utf-8") as f:
+            f.write("pass\n")
+        self.assertEqual(_completer("@sam", 0, self.ws), "@sample_file.py")
+        colored = _colorize_diff("@@ -1 +1 @@\n-old\n+new\n", _Style(True))
+        self.assertIn("\033[32m+new\033[0m", colored)
+        self.assertIn("\033[31m-old\033[0m", colored)
+
+    def test_background_jobs_and_plan_guard(self):
+        import time
+        self.assertEqual(check_tool_call("job_status", {"action": "kill", "job_id": "abc"}, mode="plan").action, "block")
+        self.assertEqual(check_tool_call("job_status", {"action": "list"}, mode="plan").action, "allow")
+
+        started = self.rt.execute("bash", {"command": "echo bg_hello", "background": True})
+        self.assertIn("Started background job", started)
+        jid = started.split()[3]
+        time.sleep(0.3)
+        lst = self.rt.execute("job_status", {"action": "list"})
+        self.assertIn(jid, lst)
+        st = self.rt.execute("job_status", {"action": "status", "job_id": jid})
+        self.assertIn("bg_hello", st)
+
+    def test_rewind_branching_explore_and_copy_extract(self):
+        from local_agent.cli import _extract_last_code_block
+        with open(os.path.join(self.ws, "needle.py"), "w", encoding="utf-8") as f:
+            f.write("ANSWER = 42\n")
+
+        llm = FakeLLM([
+            {"role": "assistant", "content": "First answer.\n```python\nprint(1)\n```"},
+            {"role": "assistant", "content": "Second answer."},
+            # Explore helper calls search_files then summarizes
+            {"role": "assistant", "content": "", "tool_calls": [{"id": "e1", "function": {"name": "search_files", "arguments": '{"pattern":"ANSWER"}'}}]},
+            {"role": "assistant", "content": "Found ANSWER = 42 in needle.py:1."},
+        ])
+        agent = LocalAgent(self.cfg, llm_client=llm, state=self.state, emit_fn=lambda k, t: None)
+        agent.run_turn("Turn one")
+        self.assertEqual(_extract_last_code_block(agent.last_assistant_text), "print(1)")
+        agent.run_turn("Turn two")
+        old_sid = self.state.session_id
+        old_path = self.state.session_path
+
+        # Rewind before turn 2 forks into a new session leaving old session intact
+        msg = agent.rewind_to_turn(2)
+        self.assertIn("Forked session", msg)
+        self.assertNotEqual(self.state.session_id, old_sid)
+        self.assertTrue(os.path.exists(old_path))
+        self.assertEqual(len(agent.list_user_turns()), 1)
+
+        # Sequential read-only explore helper
+        summary = agent.explore_fresh("Where is ANSWER?")
+        self.assertIn("needle.py:1", summary)
+
 
 if __name__ == "__main__":
     unittest.main()

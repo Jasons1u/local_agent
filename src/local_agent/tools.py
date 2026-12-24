@@ -11,6 +11,7 @@ from typing import Callable, Protocol
 
 from .config import AgentConfig
 from .context import truncate_middle
+from .jobs import JobManager
 from .state import StateStore
 
 
@@ -126,11 +127,32 @@ def build_tool_schemas(config: AgentConfig) -> list[dict]:
             "type": "function",
             "function": {
                 "name": "bash",
-                "description": "Run a shell command in the workspace. Avoid long sleep loops and inspect actual output.",
+                "description": (
+                    "Run a shell command in the workspace. Set background=true for slow commands "
+                    "so they don't block or time out; check them later with job_status."
+                ),
                 "parameters": {
                     "type": "object",
-                    "properties": {"command": {"type": "string"}},
+                    "properties": {
+                        "command": {"type": "string"},
+                        "background": {"type": "boolean", "description": "Run asynchronously and return a job_id"},
+                    },
                     "required": ["command"],
+                },
+            },
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "job_status",
+                "description": "Check output, list, or kill a background bash job.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "action": {"type": "string", "enum": ["list", "status", "kill"]},
+                        "job_id": {"type": "string"},
+                    },
+                    "required": ["action"],
                 },
             },
         },
@@ -202,6 +224,24 @@ def build_tool_schemas(config: AgentConfig) -> list[dict]:
                 },
             },
         },
+        {
+            "type": "function",
+            "function": {
+                "name": "explore",
+                "description": (
+                    "Run a sequential, read-only fresh-context search helper over the repo and return a concise summary "
+                    "(keeps large searches out of the main context)."
+                ),
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "question": {"type": "string", "description": "What to locate or summarize"},
+                        "path": {"type": "string", "description": "Starting directory (default '.')"},
+                    },
+                    "required": ["question"],
+                },
+            },
+        },
     ]
 
     if config.enable_screen_tool:
@@ -232,11 +272,15 @@ class ToolRuntime:
         state: StateStore,
         ask_fn: Callable[[str], str] | None = None,
         screen_provider: ScreenProvider | None = None,
+        explore_fn: Callable[[str, str], str] | None = None,
+        jobs: JobManager | None = None,
     ):
         self.config = config
         self.state = state
         self.ask_fn = ask_fn or (lambda q: input(f"\n[Agent asks] {q}\n> "))
         self.screen_provider: ScreenProvider = screen_provider or UnconfiguredScreenProvider()
+        self.explore_fn = explore_fn
+        self.jobs = jobs or JobManager(os.path.join(self.state.root, "jobs"), self.config.workspace)
         self._last_edit_fingerprint: str | None = None
         self._noop_edit_streak: int = 0
         self.last_diff: str = ""
@@ -249,6 +293,8 @@ class ToolRuntime:
         self.last_diff = ""
         if name == "bash":
             return self._bash(args)
+        if name == "job_status":
+            return self._job_status(args)
         if name == "read_file":
             return self._read_file(args)
         if name == "search_files":
@@ -259,6 +305,10 @@ class ToolRuntime:
             return self._write_file(args)
         if name == "ask_user":
             return self._ask_user(args)
+        if name == "explore":
+            if not self.explore_fn:
+                return "Error: explore helper is not configured."
+            return self.explore_fn(str(args.get("question") or ""), str(args.get("path") or "."))
         if name == "screen":
             if not self.config.enable_screen_tool:
                 return "Error: screen tool is disabled (set enable_screen_tool=True)."
@@ -269,6 +319,9 @@ class ToolRuntime:
         cmd = str(args.get("command") or "").strip()
         if not cmd:
             return "Error: empty command."
+        if args.get("background"):
+            job = self.jobs.start(cmd)
+            return f"Started background job {job.job_id} (pid {job.pid}). Log: {job.log_path}"
         try:
             res = subprocess.run(
                 cmd,
@@ -287,6 +340,20 @@ class ToolRuntime:
             return f"Command completed (exit {res.returncode}) with no output."
         prefix = f"Exit code {res.returncode}\n" if res.returncode != 0 else ""
         return prefix + truncate_middle(out, self.config.max_output_chars)
+
+    def _job_status(self, args: dict) -> str:
+        action = str(args.get("action") or "list")
+        if action == "list":
+            rows = self.jobs.list_jobs()
+            if not rows:
+                return "No background jobs."
+            return "\n".join(f"{r['job_id']} [{r['status']}, {r['elapsed_s']}s] pid={r['pid']} {r['command']}" for r in rows)
+        jid = str(args.get("job_id") or "").strip()
+        if not jid:
+            return "Error: missing job_id."
+        if action == "kill":
+            return self.jobs.kill(jid)
+        return self.jobs.tail(jid)
 
     def _read_file(self, args: dict) -> str:
         raw_path = str(args.get("path") or "").strip()

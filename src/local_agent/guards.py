@@ -53,6 +53,8 @@ def check_tool_call(
             return GuardDecision("block", f"Blocked '{tool_name}' in PLAN mode. Switch to /build before modifying files.")
         if tool_name == "screen" and args.get("action") in ("click", "type", "key", "drag"):
             return GuardDecision("block", "Blocked screen input action in PLAN mode.")
+        if tool_name == "job_status" and args.get("action") == "kill":
+            return GuardDecision("block", "Blocked killing a background job in PLAN mode.")
         if tool_name == "bash":
             cmd = str(args.get("command") or "")
             if MUTATING_BASH_RX.search(cmd):

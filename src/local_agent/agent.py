@@ -18,6 +18,18 @@ from .state import StateStore
 from .tools import ScreenProvider, ToolRuntime, build_tool_schemas
 
 
+def _format_tool_banner(name: str, args: dict) -> str:
+    if name == "bash":
+        return f"bash: {str(args.get('command', '')).replace(chr(10), ' ')[:140]}"
+    if name in ("read_file", "write_file", "edit_file"):
+        return f"{name}: {args.get('path', '')}"
+    if name == "search_files":
+        return f"search_files: {args.get('pattern', '')!r} in {args.get('path', '.')}"
+    if name == "ask_user":
+        return "ask_user"
+    return f"{name}({json.dumps(args, ensure_ascii=False)[:100]})"
+
+
 class LocalAgent:
     def __init__(
         self,
@@ -28,13 +40,23 @@ class LocalAgent:
         confirm_fn: Callable[[str, str], str] | None = None,
         screen_provider: ScreenProvider | None = None,
         emit_fn: Callable[[str, str], None] | None = None,
+        stream: bool = True,
     ):
         self.config = config
         self.state = state or StateStore(config.workspace, config.state_dir_name)
         self.llm = llm_client or LocalLLMClient(config)
         self.confirm_fn = confirm_fn or self._default_confirm
         self.emit = emit_fn or (lambda kind, text: print(f"[{kind}] {text}"))
-        self.runtime = ToolRuntime(config, self.state, ask_fn=ask_fn, screen_provider=screen_provider)
+        self.stream = stream
+        self.last_streamed = False
+        self.last_assistant_text: str = ""
+        self.runtime = ToolRuntime(
+            config,
+            self.state,
+            ask_fn=ask_fn,
+            screen_provider=screen_provider,
+            explore_fn=self.explore_fresh,
+        )
         self.tools = build_tool_schemas(config)
         self.messages: list[dict] = []
         self.loaded_memory_files: list[str] = []
@@ -98,6 +120,69 @@ class LocalAgent:
         self.messages.extend(m for m in hist if m.get("role") != "system")
         return f"Resumed session {session_id} ({len(hist)} messages)."
 
+    def list_user_turns(self) -> list[tuple[int, int, str]]:
+        """Returns [(turn_num, msg_index, preview), ...] for /rewind."""
+        turns = []
+        n = 0
+        for idx, m in enumerate(self.messages):
+            if m.get("role") == "user":
+                n += 1
+                flat = str(m.get("content") or "").replace("\n", " ").strip()
+                turns.append((n, idx, flat[:80] + ("..." if len(flat) > 80 else "")))
+        return turns
+
+    def rewind_to_turn(self, turn_num: int) -> str:
+        """Fork the session right BEFORE turn_num (keeps old session file intact!)."""
+        turns = self.list_user_turns()
+        if not turns:
+            return "No turns to rewind."
+        match = next((t for t in turns if t[0] == turn_num), None)
+        if not match:
+            return f"Invalid turn {turn_num}. Valid range: 1-{len(turns)}."
+        _, cut_idx, _ = match
+        old_sid = self.state.session_id
+        kept = [m for m in self.messages[:cut_idx] if m.get("role") != "system"]
+        import datetime, os, uuid
+        new_sid = f"{datetime.datetime.now().strftime('%Y%m%d_%H%M%S')}_{uuid.uuid4().hex[:6]}_fork"
+        self.state.session_id = new_sid
+        self.state.session_path = os.path.join(self.state.sessions_dir, f"{new_sid}.jsonl")
+        self.messages = []
+        self._rebuild_system_prefix()
+        for m in kept:
+            self.messages.append(m)
+            self.state.log_message(m, meta={"event": "rewind_copy", "from_session": old_sid})
+        self.turn_count = sum(1 for m in kept if m.get("role") == "user")
+        return f"Forked session before turn {turn_num}: {old_sid} → {new_sid} ({len(kept)} messages kept)."
+
+    def explore_fresh(self, question: str, path: str = ".", max_steps: int = 6) -> str:
+        """Sequential read-only fresh-context helper (shares single-flight lock; keeps main context lean)."""
+        helper_tools = [t for t in self.tools if t["function"]["name"] in ("read_file", "search_files")]
+        msgs = [
+            {
+                "role": "system",
+                "content": (
+                    "You are a concise read-only code exploration helper. Use search_files and read_file to "
+                    "answer the question with exact file paths and line numbers. Stay under 250 words."
+                ),
+            },
+            {"role": "user", "content": f"Path scope: {path}\nQuestion: {question}"},
+        ]
+        for _ in range(max_steps):
+            resp = self.llm.chat(msgs, tools=helper_tools, temperature=0.0, max_tokens=512)
+            raw_msg = resp["choices"][0]["message"]
+            valid_calls, _ = parse_tool_calls(raw_msg)
+            content_str = (raw_msg.get("content") or "").strip()
+            if not valid_calls:
+                return content_str or "(explore returned empty summary)"
+            msgs.append({"role": "assistant", "content": raw_msg.get("content"), "tool_calls": raw_msg.get("tool_calls")})
+            for cid, tname, targs in valid_calls:
+                if tname not in ("read_file", "search_files"):
+                    out = f"Blocked '{tname}' in read-only explore helper."
+                else:
+                    out = self.runtime.execute(tname, targs)
+                msgs.append({"role": "tool", "tool_call_id": cid, "content": out})
+        return "Explore helper hit step cap without final summary."
+
     def undo(self) -> str:
         _, msg = self.state.undo_last_turn()
         return msg
@@ -151,8 +236,25 @@ class LocalAgent:
 
         json_retries = 0
         final_answer = ""
+        self.last_streamed = False
         for step in range(1, self.config.max_steps_per_turn + 1):
-            resp = self.llm.chat(self.messages, tools=self.tools)
+            use_stream = self.stream and hasattr(self.llm, "chat_stream")
+            if use_stream:
+                self.emit("wait", "Thinking...")
+                resp = self.llm.chat_stream(self.messages, tools=self.tools, on_event=self.emit)
+                self.emit("stream_end", "")
+                st_info = resp.get("local_stats")
+                if st_info:
+                    parts = [f"{st_info['elapsed_s']:.1f}s"]
+                    if st_info.get("ttft_s") is not None:
+                        parts.append(f"ttft {st_info['ttft_s']:.1f}s")
+                    if st_info.get("gen_tps"):
+                        parts.append(f"{st_info['gen_tps']:.1f} t/s")
+                    elif st_info.get("chunks"):
+                        parts.append(f"{st_info['chunks']} chunks")
+                    self.emit("stats", " · ".join(parts))
+            else:
+                resp = self.llm.chat(self.messages, tools=self.tools)
             raw_msg = resp["choices"][0]["message"]
             assistant_msg = {"role": "assistant", "content": raw_msg.get("content")}
             if raw_msg.get("tool_calls"):
@@ -179,12 +281,14 @@ class LocalAgent:
                 self.messages.append(assistant_msg)
                 self.state.log_message(assistant_msg)
                 final_answer = content_str
+                self.last_assistant_text = content_str
+                self.last_streamed = use_stream
                 break
 
             json_retries = 0
             self.messages.append(assistant_msg)
             self.state.log_message(assistant_msg)
-            if content_str:
+            if content_str and not use_stream:
                 self.emit("assistant", content_str)
 
             for cid, tname, targs in valid_calls:
@@ -209,10 +313,15 @@ class LocalAgent:
                         result_txt = f"User declined tool call '{tname}': {decision.reason}"
                         self.emit("guard", result_txt)
                 else:
-                    self.emit("tool", f"{tname}({json.dumps(targs, ensure_ascii=False)[:180]})")
+                    summary = _format_tool_banner(tname, targs)
+                    self.emit("tool", summary)
                     result_txt = self.runtime.execute(tname, targs)
                     if self.runtime.last_diff:
                         self.emit("diff", self.runtime.last_diff)
+                    else:
+                        n_lines = len(result_txt.splitlines())
+                        first = result_txt.splitlines()[0][:100] if result_txt else "(empty)"
+                        self.emit("tool_result", f"{n_lines} line(s): {first}")
 
                 tool_msg = {"role": "tool", "tool_call_id": cid, "content": result_txt}
                 self.messages.append(tool_msg)
