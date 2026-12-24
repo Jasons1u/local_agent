@@ -1,0 +1,144 @@
+"""Pinned-prefix context builder & git-root memory resolver (KV-cache friendly)."""
+import json
+import os
+import subprocess
+
+
+def approx_tokens(text: str) -> int:
+    return max(1, len(text) // 4) if text else 0
+
+
+def messages_tokens(messages: list[dict]) -> int:
+    return sum(approx_tokens(json.dumps(m, ensure_ascii=False)) for m in messages)
+
+
+def find_git_root(path: str) -> str | None:
+    try:
+        res = subprocess.run(
+            ["git", "rev-parse", "--show-toplevel"],
+            cwd=path,
+            capture_output=True,
+            text=True,
+            timeout=5,
+        )
+        if res.returncode == 0:
+            return res.stdout.strip()
+    except (OSError, subprocess.SubprocessError):
+        pass
+    return None
+
+
+def _read_text_capped(path: str, limit: int = 8000) -> str:
+    try:
+        with open(path, encoding="utf-8", errors="replace") as f:
+            text = f.read().strip()
+        if len(text) > limit:
+            return text[:limit] + "\n... [truncated]"
+        return text
+    except OSError:
+        return ""
+
+
+def load_project_memory(workspace: str) -> tuple[str, list[str]]:
+    """Resolve AGENTS.md and .agent_memory/*.md starting from git repo root (fixes missing-subdir bug)."""
+    root = find_git_root(workspace) or os.path.abspath(workspace)
+    sources: list[str] = []
+    sections: list[str] = []
+
+    # Check repo-root AGENTS.md (and subdirectory AGENTS.md if different)
+    candidates = [os.path.join(root, "AGENTS.md")]
+    ws_abs = os.path.abspath(workspace)
+    if ws_abs != root:
+        candidates.append(os.path.join(ws_abs, "AGENTS.md"))
+    for fp in candidates:
+        if os.path.isfile(fp):
+            txt = _read_text_capped(fp, 6000)
+            if txt:
+                sources.append(fp)
+                sections.append(f"## Project rules ({os.path.relpath(fp, root)})\n{txt}")
+
+    # Load .agent_memory/ from git root
+    mem_dir = os.path.join(root, ".agent_memory")
+    if os.path.isdir(mem_dir):
+        mem_files = sorted(f for f in os.listdir(mem_dir) if f.endswith(".md"))
+        for name in mem_files[:10]:  # cap to prevent context bloat
+            fp = os.path.join(mem_dir, name)
+            txt = _read_text_capped(fp, 1500)
+            if txt:
+                sources.append(fp)
+                sections.append(f"### Memory: {name}\n{txt}")
+
+    return "\n\n".join(sections), sources
+
+
+def build_pinned_system_prompt(global_agents_md: str, workspace: str, mode: str, edit_mode: str) -> tuple[str, list[str]]:
+    """Build static system prefix so llama.cpp reuses KV cache across turns."""
+    parts = [
+        "You are a concise, evidence-driven local coding assistant.",
+        f"Working directory: {os.path.abspath(workspace)}",
+        f"Edit format: {edit_mode} (use read_file before editing unfamiliar code).",
+    ]
+    loaded: list[str] = []
+    if global_agents_md and os.path.isfile(global_agents_md):
+        g_txt = _read_text_capped(global_agents_md, 6000)
+        if g_txt:
+            parts.append(g_txt)
+            loaded.append(global_agents_md)
+
+    proj_mem, mem_sources = load_project_memory(workspace)
+    if proj_mem:
+        parts.append(proj_mem)
+        loaded.extend(mem_sources)
+
+    if mode == "plan":
+        parts.append(
+            "MODE: PLAN (read-only). Do NOT modify files or run mutating commands. "
+            "Investigate, ask clarifying questions if ambiguous, and propose a minimal plan."
+        )
+    else:
+        parts.append("MODE: BUILD. Make only the minimal changes requested and verify them with checks.")
+
+    return "\n\n".join(parts), loaded
+
+
+def git_status_brief(workspace: str) -> str:
+    root = find_git_root(workspace)
+    if not root:
+        return "(not a git repository)"
+    try:
+        st = subprocess.run(["git", "status", "--short"], cwd=root, capture_output=True, text=True, timeout=5)
+        df = subprocess.run(["git", "diff", "--stat"], cwd=root, capture_output=True, text=True, timeout=5)
+        out = (st.stdout.strip() or "(clean)") + ("\n" + df.stdout.strip() if df.stdout.strip() else "")
+        return out[:1500]
+    except (OSError, subprocess.SubprocessError):
+        return "(git status unavailable)"
+
+
+def build_handoff_message(task_state: dict, workspace: str) -> dict:
+    """Build a crisp fresh-context handover message from structured JSON state + git status."""
+    lines = ["[Fresh session handover — prior noisy history cleared to prevent context rot.]"]
+    if task_state.get("goal"):
+        lines.append(f"Goal: {task_state['goal']}")
+    for label, key in [
+        ("Decisions", "decisions"),
+        ("Verified facts", "verified_facts"),
+        ("Files touched", "files_touched"),
+        ("Open errors", "open_errors"),
+    ]:
+        items = task_state.get(key) or []
+        if items:
+            lines.append(f"{label}: " + "; ".join(str(x) for x in items[-10:]))
+    if task_state.get("next_step"):
+        lines.append(f"Next step: {task_state['next_step']}")
+    lines.append(f"Git status:\n{git_status_brief(workspace)}")
+    return {"role": "user", "content": "\n".join(lines)}
+
+
+def truncate_middle(text: str, limit: int = 4000) -> str:
+    """Preserve head + tail + line counts (keeps tracebacks and exit summaries visible)."""
+    if not text or len(text) <= limit:
+        return text or ""
+    head = int(limit * 0.5)
+    tail = limit - head - 60
+    omitted = len(text) - head - tail
+    return f"{text[:head]}\n\n... [truncated {omitted} chars] ...\n\n{text[-tail:]}"

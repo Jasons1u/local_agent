@@ -1,0 +1,12 @@
+__pycache__/
+*.py[cod]
+*.egg-info/
+dist/
+build/
+.venv/
+.pytest_cache/
+
+# Local runtime state, session logs, undo backups, and private guard patterns
+.agent_state/
+local_guards.json
+eval_results/
