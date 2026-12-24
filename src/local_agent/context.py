@@ -1,4 +1,5 @@
 """Pinned-prefix context builder & git-root memory resolver (KV-cache friendly)."""
+import ast
 import json
 import os
 import subprocess
@@ -71,6 +72,52 @@ def load_project_memory(workspace: str) -> tuple[str, list[str]]:
     return "\n\n".join(sections), sources
 
 
+_SKIP_DIRS = {
+    ".git", ".agent_state", "__pycache__", "node_modules", ".venv",
+    "venv", "dist", "build", ".pytest_cache", ".mypy_cache", ".ruff_cache",
+}
+
+
+def build_repo_map(workspace: str, max_files: int = 60, max_chars: int = 1600) -> str:
+    """Compact tree + top-level Python symbols (pinned once in prefix for KV-cache reuse)."""
+    root = find_git_root(workspace) or os.path.abspath(workspace)
+    entries: list[str] = []
+    for r, dirs, files in os.walk(root):
+        dirs[:] = sorted(d for d in dirs if d not in _SKIP_DIRS and not d.endswith(".egg-info"))
+        for fn in sorted(files):
+            if fn.endswith((".pyc", ".pyo", ".so", ".gguf", ".bak", ".tmp")):
+                continue
+            fp = os.path.join(r, fn)
+            rel = os.path.relpath(fp, root)
+            line = rel
+            if fn.endswith(".py"):
+                try:
+                    if os.path.getsize(fp) <= 128_000:
+                        with open(fp, encoding="utf-8", errors="ignore") as f:
+                            tree = ast.parse(f.read(), filename=rel)
+                        syms = [
+                            node.name
+                            for node in tree.body
+                            if isinstance(node, (ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef))
+                            and not node.name.startswith("__")
+                        ]
+                        if syms:
+                            line += "  (" + ", ".join(syms[:8]) + (", …" if len(syms) > 8 else "") + ")"
+                except (OSError, SyntaxError):
+                    pass
+            entries.append(line)
+            if len(entries) >= max_files:
+                break
+        if len(entries) >= max_files:
+            break
+    if not entries:
+        return ""
+    out = "\n".join(entries)
+    if len(out) > max_chars:
+        out = out[:max_chars].rstrip() + "\n… [repo map truncated]"
+    return out
+
+
 def build_pinned_system_prompt(global_agents_md: str, workspace: str, mode: str, edit_mode: str) -> tuple[str, list[str]]:
     """Build static system prefix so llama.cpp reuses KV cache across turns."""
     parts = [
@@ -89,6 +136,10 @@ def build_pinned_system_prompt(global_agents_md: str, workspace: str, mode: str,
     if proj_mem:
         parts.append(proj_mem)
         loaded.extend(mem_sources)
+
+    repo_map = build_repo_map(workspace)
+    if repo_map:
+        parts.append(f"## Repo map\n{repo_map}")
 
     if mode == "plan":
         parts.append(

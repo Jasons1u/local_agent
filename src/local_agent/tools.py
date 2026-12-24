@@ -283,7 +283,27 @@ class ToolRuntime:
         self.jobs = jobs or JobManager(os.path.join(self.state.root, "jobs"), self.config.workspace)
         self._last_edit_fingerprint: str | None = None
         self._noop_edit_streak: int = 0
+        self._file_hashes: dict[str, str] = {}  # abs_path -> sha256 last seen/written by agent
         self.last_diff: str = ""
+
+    @staticmethod
+    def _sha256_bytes(data: bytes) -> str:
+        return hashlib.sha256(data).hexdigest()
+
+    def _record_file_hash(self, abs_path: str, content: str) -> None:
+        self._file_hashes[abs_path] = self._sha256_bytes(content.encode("utf-8"))
+
+    def _check_external_change(self, abs_path: str, current_content: str) -> str | None:
+        expected = self._file_hashes.get(abs_path)
+        if expected is None:
+            return None  # file not yet read in this session
+        actual = self._sha256_bytes(current_content.encode("utf-8"))
+        if actual != expected:
+            return (
+                "Rejected: file changed externally since your last read_file. "
+                "Re-read the file first so you don't overwrite hand edits."
+            )
+        return None
 
     def _resolve(self, path: str) -> str:
         expanded = os.path.expanduser(path)
@@ -366,9 +386,11 @@ class ToolRuntime:
         limit = max(1, min(400, int(args.get("limit") or self.config.read_page_lines)))
         try:
             with open(fp, encoding="utf-8", errors="replace") as f:
-                all_lines = f.readlines()
+                full_text = f.read()
+            all_lines = full_text.splitlines(keepends=True)
         except OSError as e:
             return f"Error reading file: {e}"
+        self._record_file_hash(fp, full_text)
         total = len(all_lines)
         start_i = offset - 1
         end_i = min(total, start_i + limit)
@@ -455,6 +477,10 @@ class ToolRuntime:
         with open(fp, encoding="utf-8", errors="replace") as f:
             old_content = f.read()
 
+        ext_err = self._check_external_change(fp, old_content)
+        if ext_err:
+            return ext_err
+
         if self.config.edit_mode == "hashline":
             sa = self._parse_anchor(args.get("start_anchor", ""))
             ea = self._parse_anchor(args.get("end_anchor", ""))
@@ -494,6 +520,7 @@ class ToolRuntime:
 
         self.state.backup_before_write(fp)
         _atomic_write(fp, new_content)
+        self._record_file_hash(fp, new_content)
         self.state.record_file_touched(fp)
         self.last_diff = make_unified_diff(raw_path, old_content, new_content)
         diag = ""
@@ -514,10 +541,14 @@ class ToolRuntime:
         if os.path.isfile(fp):
             with open(fp, encoding="utf-8", errors="replace") as f:
                 old_content = f.read()
+            ext_err = self._check_external_change(fp, old_content)
+            if ext_err:
+                return ext_err
         else:
             old_content = ""
         self.state.backup_before_write(fp)
         _atomic_write(fp, content)
+        self._record_file_hash(fp, content)
         self.state.record_file_touched(fp)
         self.last_diff = make_unified_diff(raw_path, old_content, content)
         diag = ""

@@ -1,4 +1,4 @@
-"""Interactive terminal CLI: fluid streaming, visual turn separation, history, tab-complete, zero slowdown."""
+"""Interactive terminal CLI: fluid inline UI, live markdown/thinking/diff styling, zero slowdown."""
 import argparse
 import atexit
 import base64
@@ -9,6 +9,8 @@ import select
 import shutil
 import subprocess
 import sys
+import threading
+import time
 
 from .agent import LocalAgent
 from .config import AgentConfig
@@ -17,10 +19,186 @@ from .eval_runner import run_eval
 
 AT_FILE_RX = re.compile(r"@([A-Za-z0-9_./-]+)")
 CODE_BLOCK_RX = re.compile(r"```(?:[^\n]*)\n(.*?)```", re.S)
+BOLD_RX = re.compile(r"\*\*([^*\n]+)\*\*")
+INLINE_CODE_RX = re.compile(r"`([^`\n]+)`")
 COMMANDS = [
     "/plan", "/build", "/undo", "/handoff", "/verify",
     "/resume", "/rewind", "/jobs", "/copy", "/history", "/state", "/status", "/clear", "/help", "/exit",
 ]
+
+
+def _use_color() -> bool:
+    return sys.stdout.isatty() and not os.environ.get("NO_COLOR")
+
+
+class _Style:
+    def __init__(self, enabled: bool):
+        self.on = enabled
+
+    def wrap(self, code: str, text: str) -> str:
+        return f"\033[{code}m{text}\033[0m" if self.on else text
+
+    def dim(self, text: str) -> str: return self.wrap("2", text)
+    def dim_italic(self, text: str) -> str: return self.wrap("2;3", text)
+    def bold(self, text: str) -> str: return self.wrap("1", text)
+    def cyan(self, text: str) -> str: return self.wrap("36", text)
+    def bold_cyan(self, text: str) -> str: return self.wrap("1;36", text)
+    def green(self, text: str) -> str: return self.wrap("32", text)
+    def bold_green(self, text: str) -> str: return self.wrap("1;32", text)
+    def red(self, text: str) -> str: return self.wrap("31", text)
+    def yellow(self, text: str) -> str: return self.wrap("33", text)
+    def bold_yellow(self, text: str) -> str: return self.wrap("1;33", text)
+    def bright_blue(self, text: str) -> str: return self.wrap("94", text)
+
+
+def _term_width(cap: int = 80) -> int:
+    cols = shutil.get_terminal_size((80, 24)).columns
+    return max(36, min(cap, cols - 2))
+
+
+def _rule(st: _Style, char: str = "─") -> str:
+    return st.dim(char * _term_width())
+
+
+def _fmt_ctx(tokens: int) -> str:
+    return f"{tokens // 1024}k" if tokens >= 1024 and tokens % 1024 == 0 else (f"{tokens / 1000:.1f}k" if tokens >= 1000 else str(tokens))
+
+
+def _ctx_bar(ratio: float, st: _Style, width: int = 8) -> str:
+    clamped = max(0.0, min(1.0, ratio))
+    filled = int(round(clamped * width))
+    bar = "█" * filled + "░" * (width - filled)
+    pct = f"{ratio * 100:.0f}%"
+    if ratio >= 0.60:
+        return st.red(bar) + " " + st.red(pct)
+    if ratio >= 0.40:
+        return st.yellow(bar) + " " + st.yellow(pct)
+    return st.green(bar) + " " + st.dim(pct)
+
+
+def _style_inline_md(line: str, st: _Style) -> str:
+    if not st.on:
+        return line
+    if line.lstrip().startswith("#"):
+        return st.bold(line.lstrip("# ").strip()) if line.startswith("#") else line
+    line = INLINE_CODE_RX.sub(lambda m: st.cyan(m.group(1)), line)
+    line = BOLD_RX.sub(lambda m: st.bold(m.group(1)), line)
+    return line
+
+
+def _colorize_diff(diff_text: str, st: _Style) -> str:
+    if not st.on:
+        return diff_text
+    out = []
+    for line in diff_text.splitlines():
+        if line.startswith(("+++", "---", "@@")):
+            out.append(st.dim("  │ ") + st.cyan(line))
+        elif line.startswith("+"):
+            out.append(st.dim("  │ ") + st.green(line))
+        elif line.startswith("-"):
+            out.append(st.dim("  │ ") + st.red(line))
+        else:
+            out.append(st.dim("  │ ") + st.dim(line))
+    return st.dim("  ╭─ diff\n") + "\n".join(out) + "\n" + st.dim("  ╰─")
+
+
+def _bot_sprite(st: _Style) -> list[str]:
+    """Render a zoomed-in 20x10 truecolor half-block astromech dome (5 lines tall, matches card)."""
+    palette = {
+        ".": None,
+        "s": (192, 200, 212),  # bright silver dome
+        "d": (118, 128, 144),  # shaded dome rim
+        "w": (244, 248, 252),  # crisp white collar / lens glint
+        "g": (176, 186, 198),  # grey vent
+        "b": (40, 104, 212),   # bold cobalt blue panels
+        "k": (20, 26, 36),     # dark camera eye
+        "r": (232, 62, 54),    # bright red sensor LED
+    }
+    grid = [
+        "......ssssssss......",
+        "....ssbbssssbbss....",
+        "...ssbbsskkssbbss...",
+        "..sssbsskkkkssbsss..",
+        "..ssbbsskwwkssbbss..",
+        ".ssbbbsskkkkssbbbss.",
+        ".ddssssssbbssrssddd.",
+        ".ddbbddbbssbbddbbdd.",
+        ".dddddddddddddddddd.",
+        ".wwwbbwwwggwwwbbwww.",
+    ]
+    rows: list[str] = []
+    for y in range(0, len(grid), 2):
+        top_r, bot_r = grid[y], grid[y + 1]
+        if not st.on:
+            rows.append("".join("█" if (t != "." or b != ".") else " " for t, b in zip(top_r, bot_r)))
+            continue
+        line = []
+        for tc, bc in zip(top_r, bot_r):
+            fg = palette[tc]
+            bg = palette[bc]
+            if fg is None and bg is None:
+                line.append(" ")
+            elif fg is not None and bg is None:
+                line.append(f"\033[38;2;{fg[0]};{fg[1]};{fg[2]}m▀\033[0m")
+            elif fg is None and bg is not None:
+                line.append(f"\033[38;2;{bg[0]};{bg[1]};{bg[2]}m▄\033[0m")
+            elif fg == bg:
+                line.append(f"\033[38;2;{fg[0]};{fg[1]};{fg[2]}m█\033[0m")
+            else:
+                line.append(
+                    f"\033[38;2;{fg[0]};{fg[1]};{fg[2]}m"
+                    f"\033[48;2;{bg[0]};{bg[1]};{bg[2]}m▀\033[0m"
+                )
+        rows.append("".join(line))
+    return rows
+
+
+def _rl_wrap(ansi_str: str) -> str:
+    """Wrap ANSI escapes with readline invisible markers so cursor/history editing stays aligned."""
+    return re.sub(r"(\033\[[0-9;]*m)", "\001\\1\002", ansi_str)
+
+
+def _bot_face(mode: str, ratio: float, st: _Style) -> str:
+    if ratio >= 0.60:
+        return st.yellow("[⊙_⊙]")
+    if mode == "plan":
+        return st.cyan("[•_•]")
+    return st.cyan("[•‿•]")
+
+
+def _print_startup_card(agent: LocalAgent, st: _Style) -> None:
+    sprite = _bot_sprite(st)
+    w = _term_width(60)
+    inner = w - 2
+    title = " local-agent "
+    top = st.dim("╭──") + st.bold_cyan(title) + st.dim("─" * max(1, inner - len(title) - 2) + "╮")
+    bot = st.dim("╰" + "─" * inner + "╯")
+
+    def row(raw_text: str, styled: str | None = None) -> str:
+        pad = max(0, inner - 2 - len(raw_text))
+        body = styled if styled is not None else raw_text
+        return st.dim("│ ") + body + (" " * pad) + st.dim(" │")
+
+    model = agent.config.model
+    if len(model) > inner - 11:
+        model = model[: inner - 14] + "..."
+    ctx_s = _fmt_ctx(agent.config.context_limit)
+    meta = f"{agent.config.mode.upper()} · {agent.config.edit_mode} · ctx {ctx_s} · mem {len(agent.loaded_memory_files)} · guards {len(agent.custom_confirm_patterns)}"
+    card = [
+        top,
+        row(f"model: {model}", st.dim("model: ") + st.bold(model)),
+        row(meta, st.dim(meta)),
+        row("type /help for commands", st.dim("type /help for commands")),
+        bot,
+    ]
+    print()
+    # Center the 5-line card vertically alongside the 7-line sprite
+    offset = max(0, (len(sprite) - len(card)) // 2)
+    for i in range(max(len(sprite), len(card))):
+        pix = sprite[i] if i < len(sprite) else (" " * 20)
+        ci = i - offset
+        c_line = card[ci] if 0 <= ci < len(card) else ""
+        print(f"  {pix}   {c_line}")
 
 
 def _copy_to_clipboard(text: str) -> tuple[bool, str]:
@@ -46,7 +224,7 @@ def _extract_last_code_block(text: str) -> str | None:
 
 
 def _drain_typeahead() -> list[str]:
-    """Non-blocking read of lines typed while the model was streaming (safe: only called between turns)."""
+    """Non-blocking read of lines typed while the model was streaming (only called between turns)."""
     if not sys.stdin.isatty():
         return []
     queued: list[str] = []
@@ -64,49 +242,6 @@ def _drain_typeahead() -> list[str]:
         if s:
             queued.append(s)
     return queued
-
-
-def _use_color() -> bool:
-    return sys.stdout.isatty() and not os.environ.get("NO_COLOR")
-
-
-class _Style:
-    def __init__(self, enabled: bool):
-        self.on = enabled
-
-    def wrap(self, code: str, text: str) -> str:
-        return f"\033[{code}m{text}\033[0m" if self.on else text
-
-    def dim(self, text: str) -> str: return self.wrap("2", text)
-    def bold(self, text: str) -> str: return self.wrap("1", text)
-    def cyan(self, text: str) -> str: return self.wrap("36", text)
-    def bold_cyan(self, text: str) -> str: return self.wrap("1;36", text)
-    def green(self, text: str) -> str: return self.wrap("32", text)
-    def bold_green(self, text: str) -> str: return self.wrap("1;32", text)
-    def red(self, text: str) -> str: return self.wrap("31", text)
-    def yellow(self, text: str) -> str: return self.wrap("33", text)
-    def magenta(self, text: str) -> str: return self.wrap("35", text)
-
-
-def _rule(st: _Style, char: str = "─", max_w: int = 76) -> str:
-    cols = shutil.get_terminal_size((80, 24)).columns
-    return st.dim(char * min(max_w, max(24, cols - 2)))
-
-
-def _colorize_diff(diff_text: str, st: _Style) -> str:
-    if not st.on:
-        return diff_text
-    out = []
-    for line in diff_text.splitlines():
-        if line.startswith(("+++", "---", "@@")):
-            out.append(st.cyan(line))
-        elif line.startswith("+"):
-            out.append(st.green(line))
-        elif line.startswith("-"):
-            out.append(st.red(line))
-        else:
-            out.append(line)
-    return "\n".join(out)
 
 
 def _completer(text: str, state: int, workspace: str) -> str | None:
@@ -172,11 +307,7 @@ def _read_user_input(prompt_label: str) -> str:
 
 
 def _format_user_history(messages: list[dict]) -> str:
-    prompts = [
-        str(m.get("content") or "").strip()
-        for m in messages
-        if m.get("role") == "user"
-    ]
+    prompts = [str(m.get("content") or "").strip() for m in messages if m.get("role") == "user"]
     if not prompts:
         return "No user prompts yet in this session."
     lines = []
@@ -188,17 +319,53 @@ def _format_user_history(messages: list[dict]) -> str:
     return "\n".join(lines)
 
 
-def _make_emitter(st: _Style):
-    # Track streaming state without redrawing or buffering (keeps stdout fluid and zero-overhead)
-    s = {"mode": None, "wait_shown": False, "bol": True}
+class _Spinner:
+    FRAMES = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"
 
-    def _clear_wait() -> None:
-        if s["wait_shown"]:
-            sys.stdout.write("\r\033[K" if st.on else "\n")
+    def __init__(self, st: _Style):
+        self.st = st
+        self._stop = threading.Event()
+        self._thread: threading.Thread | None = None
+
+    def start(self, label: str) -> None:
+        self.stop()
+        if not self.st.on:
+            sys.stdout.write(f"\n  … {label}\n")
             sys.stdout.flush()
-            s["wait_shown"] = False
+            return
+        self._stop.clear()
+        t0 = time.perf_counter()
 
-    def _write_indented(text: str, prefix: str, dim: bool = False) -> None:
+        def run() -> None:
+            i = 0
+            sys.stdout.write("\n")
+            while not self._stop.is_set():
+                elapsed = time.perf_counter() - t0
+                fr = self.FRAMES[i % len(self.FRAMES)]
+                sys.stdout.write(f"\r\033[K  {self.st.cyan(fr)} {self.st.dim(f'{label} {elapsed:.1f}s')}")
+                sys.stdout.flush()
+                i += 1
+                self._stop.wait(0.12)
+
+        self._thread = threading.Thread(target=run, daemon=True)
+        self._thread.start()
+
+    def stop(self) -> None:
+        if self._thread is not None:
+            self._stop.set()
+            self._thread.join(timeout=0.3)
+            self._thread = None
+            if self.st.on:
+                sys.stdout.write("\r\033[K")
+                sys.stdout.flush()
+
+
+def _make_emitter(st: _Style):
+    spinner = _Spinner(st)
+    # Streaming state: mode in (None, "reasoning", "content", "tool")
+    s = {"mode": None, "bol": True, "in_code": False, "line_buf": ""}
+
+    def _write_indented(text: str, prefix: str, dim_italic: bool = False) -> None:
         out = []
         for ch in text:
             if s["bol"]:
@@ -208,14 +375,37 @@ def _make_emitter(st: _Style):
             if ch == "\n":
                 s["bol"] = True
         chunk = "".join(out)
-        if dim and st.on:
-            sys.stdout.write(f"\033[2m{chunk}\033[0m")
+        sys.stdout.write(st.dim_italic(chunk) if dim_italic else chunk)
+        sys.stdout.flush()
+
+    def _flush_content_line(final_nl: bool) -> None:
+        raw = s["line_buf"]
+        s["line_buf"] = ""
+        if not raw and not final_nl:
+            return
+        stripped = raw.strip()
+        if st.on:
+            # Replace the just-streamed plain line cleanly in place with styled text
+            sys.stdout.write("\r\033[K")
+        if stripped.startswith("```"):
+            if not s["in_code"]:
+                lang = stripped[3:].strip()
+                tag = f" {lang}" if lang else ""
+                sys.stdout.write(st.dim("  ╭─ code") + st.cyan(tag) + ("\n" if final_nl else ""))
+                s["in_code"] = True
+            else:
+                sys.stdout.write(st.dim("  ╰─") + ("\n" if final_nl else ""))
+                s["in_code"] = False
+        elif s["in_code"]:
+            sys.stdout.write(st.dim("  │ ") + st.cyan(raw) + ("\n" if final_nl else ""))
         else:
-            sys.stdout.write(chunk)
+            prefix = st.bold_green("● ") if s.get("first_line") else ""
+            s["first_line"] = False
+            sys.stdout.write(prefix + _style_inline_md(raw, st) + ("\n" if final_nl else ""))
         sys.stdout.flush()
 
     def _end_stream() -> None:
-        _clear_wait()
+        spinner.stop()
         mode = s["mode"]
         if mode == "reasoning":
             if not s["bol"]:
@@ -223,15 +413,22 @@ def _make_emitter(st: _Style):
             sys.stdout.write(st.dim("  ╰─") + "\n")
             sys.stdout.flush()
         elif mode == "content":
-            if not s["bol"]:
+            if s["line_buf"]:
+                _flush_content_line(final_nl=True)
+            elif not s["bol"]:
                 sys.stdout.write("\n")
-            sys.stdout.flush()
+                sys.stdout.flush()
+            if s["in_code"]:
+                sys.stdout.write(st.dim("  ╰─") + "\n")
+                sys.stdout.flush()
+                s["in_code"] = False
         elif mode == "tool":
             if not s["bol"]:
                 sys.stdout.write("\n")
             sys.stdout.flush()
         s["mode"] = None
         s["bol"] = True
+        s["line_buf"] = ""
 
     try:
         from rich.console import Console
@@ -244,44 +441,57 @@ def _make_emitter(st: _Style):
 
     def emit(kind: str, text: str) -> None:
         if kind == "wait":
-            sys.stdout.write("\n" + st.dim(f"  … {text}"))
-            sys.stdout.flush()
-            s["wait_shown"] = True
+            spinner.start(text)
             return
 
         if kind == "reasoning_delta":
-            _clear_wait()
+            spinner.stop()
             if s["mode"] != "reasoning":
                 if s["mode"] is not None:
                     _end_stream()
                 sys.stdout.write("\n" + st.dim("  ╭─ thinking") + "\n")
                 s["mode"] = "reasoning"
                 s["bol"] = True
-            _write_indented(text, "  │ ", dim=True)
+            _write_indented(text, "  │ ", dim_italic=True)
             return
 
         if kind == "content_delta":
-            _clear_wait()
+            spinner.stop()
             if s["mode"] != "content":
                 if s["mode"] is not None:
                     _end_stream()
-                sys.stdout.write("\n" + st.bold_green("● ") )
+                sys.stdout.write("\n" + st.bold_green("● "))
                 s["mode"] = "content"
                 s["bol"] = False
-            sys.stdout.write(text)
-            sys.stdout.flush()
-            s["bol"] = text.endswith("\n")
+                s["first_line"] = True
+            # Echo every token live right away; re-style completed line in place on newline
+            if "\n" in text:
+                parts = text.split("\n")
+                s["line_buf"] += parts[0]
+                _flush_content_line(final_nl=True)
+                for mid in parts[1:-1]:
+                    s["line_buf"] = mid
+                    _flush_content_line(final_nl=True)
+                s["line_buf"] = parts[-1]
+                if parts[-1]:
+                    sys.stdout.write(parts[-1])
+                    sys.stdout.flush()
+                s["bol"] = (parts[-1] == "")
+            else:
+                s["line_buf"] += text
+                sys.stdout.write(text)
+                sys.stdout.flush()
             return
 
         if kind == "tool_delta":
-            _clear_wait()
+            spinner.stop()
             if s["mode"] != "tool":
                 if s["mode"] is not None:
                     _end_stream()
-                sys.stdout.write("\n" + st.dim("  … preparing tool call: "))
+                sys.stdout.write("\n" + st.dim("  … preparing "))
                 s["mode"] = "tool"
                 s["bol"] = False
-            sys.stdout.write(st.dim(text))
+            sys.stdout.write(st.cyan(text))
             sys.stdout.flush()
             return
 
@@ -291,11 +501,11 @@ def _make_emitter(st: _Style):
 
         _end_stream()
         if kind == "stats":
-            print(st.dim(f"  ⏱ {text}"))
+            print(st.dim(f"  ── {text}"))
         elif kind == "tool":
-            print(st.cyan(f"  → {text}"))
+            print(st.bright_blue("  ⚡ ") + st.bold(text))
         elif kind == "tool_result":
-            print(st.dim(f"    ← {text}"))
+            print(st.dim(f"     └─ {text}"))
         elif kind == "diff":
             if console:
                 console.print(Syntax(text, "diff", theme="monokai", word_wrap=False))
@@ -310,7 +520,7 @@ def _make_emitter(st: _Style):
             if console:
                 console.print(Panel(text, title=kind.upper(), border_style="yellow"))
             else:
-                print(st.yellow(f"  [{kind.upper()}] {text}"))
+                print(st.yellow(f"  ▲ [{kind.upper()}] {text}"))
         else:
             print(text)
 
@@ -342,39 +552,29 @@ def _interactive(agent: LocalAgent) -> None:
     emit = _make_emitter(st)
     agent.emit = emit
     _setup_readline(os.path.join(agent.state.root, "cli_history"), agent.config.workspace)
-
-    print(_rule(st, "━"))
-    print(st.bold("  local-agent v0.3") + st.dim(f"  ·  session {agent.state.session_id}"))
-    print(
-        st.dim("  ")
-        + st.cyan(f"model={agent.config.model}")
-        + st.dim(
-            f"  |  mode={agent.config.mode.upper()}  |  edit={agent.config.edit_mode}"
-            f"  |  mem={len(agent.loaded_memory_files)}  |  guards={len(agent.custom_confirm_patterns)}"
-        )
-    )
-    print(st.dim("  Type /help for commands & shortcuts"))
-    print(_rule(st, "━"))
+    _print_startup_card(agent, st)
 
     prompt_queue: list[str] = []
     while True:
         used, limit, ratio = agent.context_usage()
-        mode_str = st.yellow("PLAN") if agent.config.mode == "plan" else st.cyan("BUILD")
-        turn_tag = f"t{agent.turn_count + 1}"
+        mode_str = st.bold_yellow("PLAN") if agent.config.mode == "plan" else st.bold_cyan("BUILD")
+        meter = _ctx_bar(ratio, st)
+        turn_tag = st.dim(f"t{agent.turn_count + 1}")
         if prompt_queue:
             line = prompt_queue.pop(0)
             print("\n" + _rule(st))
-            print(f"{st.dim(f'[queued · {len(prompt_queue)} left]')} {mode_str} {st.bold_cyan('❯')} {line}")
+            print(f"  {st.dim(f'queued · {len(prompt_queue)} left')} {mode_str} {st.bold_cyan('❯')} {line}")
         else:
             print("\n" + _rule(st))
-            prompt_label = f"{st.dim(f'[{turn_tag} · {ratio*100:.0f}%]')} {mode_str} {st.bold_cyan('❯')} "
+            bot = _bot_face(agent.config.mode, ratio, st)
+            prompt_label = _rl_wrap(f" {bot} {turn_tag} {meter} {mode_str} {st.bold_cyan('❯')} ")
             try:
                 line = _read_user_input(prompt_label)
             except EOFError:
                 print("\nExiting.")
                 break
             except KeyboardInterrupt:
-                print("\n" + st.dim("(Use /exit to quit.)"))
+                print("\n" + st.dim("  (Use /exit to quit.)"))
                 continue
         if not line:
             continue
@@ -384,6 +584,7 @@ def _interactive(agent: LocalAgent) -> None:
             if sys.stdout.isatty():
                 sys.stdout.write("\033[2J\033[H")
                 sys.stdout.flush()
+            _print_startup_card(agent, st)
             continue
         if line == "/help":
             print(st.dim("  Commands:  /plan /build /undo /handoff /verify /resume [id] /rewind [n] /jobs [id|kill id] /copy [code] /history /state /status /clear /exit"))
@@ -397,7 +598,7 @@ def _interactive(agent: LocalAgent) -> None:
             if not payload:
                 print("No code block found in last reply."); continue
             _, msg = _copy_to_clipboard(payload)
-            print(msg); continue
+            print(st.dim(f"  {msg}")); continue
         if line.startswith("/jobs"):
             parts = line.split()
             if len(parts) == 1:
@@ -462,13 +663,11 @@ def _interactive(agent: LocalAgent) -> None:
             )
             continue
 
-        # Clear divider separating the user prompt from the model output
         expanded = expand_at_files(line, agent.config.workspace)
         try:
             reply = agent.run_turn(expanded)
             if reply and not agent.last_streamed:
                 emit("assistant", reply)
-            # Pick up any lines the user typed ahead while streaming
             for q_line in _drain_typeahead():
                 prompt_queue.append(q_line)
                 print(st.dim(f"  [queued next: {q_line[:60]}]"))

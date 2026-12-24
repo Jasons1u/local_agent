@@ -256,6 +256,12 @@ class TestLocalAgent(unittest.TestCase):
         self.assertIn("\033[32m+new\033[0m", colored)
         self.assertIn("\033[31m-old\033[0m", colored)
 
+        from local_agent.cli import _ctx_bar, _fmt_ctx, _style_inline_md
+        self.assertEqual(_fmt_ctx(65536), "64k")
+        self.assertIn("25%", _ctx_bar(0.25, _Style(False)))
+        self.assertIn("\033[36mfoo()\033[0m", _style_inline_md("call `foo()` now", _Style(True)))
+        self.assertIn("\033[1mhi\033[0m", _style_inline_md("say **hi**", _Style(True)))
+
     def test_background_jobs_and_plan_guard(self):
         import time
         self.assertEqual(check_tool_call("job_status", {"action": "kill", "job_id": "abc"}, mode="plan").action, "block")
@@ -299,6 +305,34 @@ class TestLocalAgent(unittest.TestCase):
         # Sequential read-only explore helper
         summary = agent.explore_fresh("Where is ANSWER?")
         self.assertIn("needle.py:1", summary)
+
+    def test_repo_map_and_external_change_guard(self):
+        from local_agent.context import build_repo_map
+
+        target = os.path.join(self.ws, "mod.py")
+        with open(target, "w", encoding="utf-8") as f:
+            f.write("class Widget:\n    pass\n\ndef compute(x):\n    return x + 1\n")
+
+        rmap = build_repo_map(self.ws)
+        self.assertIn("mod.py", rmap)
+        self.assertIn("Widget", rmap)
+        self.assertIn("compute", rmap)
+
+        # Agent reads file -> user modifies it externally -> edit_file & write_file MUST reject
+        self.rt.execute("read_file", {"path": "mod.py"})
+        with open(target, "w", encoding="utf-8") as f:
+            f.write("class Widget:\n    pass\n\ndef compute(x):\n    return x + 999  # hand edit\n")
+
+        rej_edit = self.rt.execute("edit_file", {"path": "mod.py", "old_string": "return x + 1", "new_string": "return x + 2"})
+        self.assertIn("changed externally", rej_edit)
+        rej_write = self.rt.execute("write_file", {"path": "mod.py", "content": "x = 0\n"})
+        self.assertIn("changed externally", rej_write)
+        self.assertIn("hand edit", open(target, encoding="utf-8").read())
+
+        # After re-reading, edit succeeds cleanly
+        self.rt.execute("read_file", {"path": "mod.py"})
+        ok = self.rt.execute("edit_file", {"path": "mod.py", "old_string": "return x + 999", "new_string": "return x + 1000"})
+        self.assertIn("Edited mod.py", ok)
 
 
 if __name__ == "__main__":
