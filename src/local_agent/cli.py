@@ -91,6 +91,66 @@ def _rule(st: _Style, char: str = "─") -> str:
     return st.dim(char * _term_width())
 
 
+def _laser_rule(st: _Style, t: float, period_s: float = 2.2) -> str:
+    """Three-line Star Wars blaster on the left firing a red bolt across the divider."""
+    w = _term_width()
+    if not st.on:
+        return "─" * w
+    phase = (t % period_s) / period_s
+
+    s_dark = "\033[38;2;88;110;117m"
+    s_mid = "\033[38;2;101;123;131m"
+    s_hi = "\033[38;2;147;161;161m"
+    rst = "\033[0m"
+
+    if phase < 0.08:
+        flash_top = f"\033[1;38;2;253;246;227m╲{rst}"
+        flash_mid = f"\033[1;38;2;253;246;227m✦{rst}"
+        flash_bot = f"\033[1;38;2;253;246;227m╱{rst}"
+    elif phase < 0.14:
+        flash_top = " "
+        flash_mid = f"\033[1;38;2;203;75;22m•{rst}"
+        flash_bot = " "
+    else:
+        flash_top = " "
+        flash_mid = " "
+        flash_bot = " "
+
+    # E-11 silhouette: scope on risers + front sight / receiver + vented barrel / grip + trigger + mag
+    row1 = f"    {s_mid}▄{s_hi}▀▀▀▀▀▀{s_mid}▄{rst}     {s_hi}▄{rst} {flash_top}"
+    gun_mid = (
+        f" {s_dark}▄{s_mid}██"
+        f"{s_hi}███████{s_mid}███"
+        f"{s_dark}▓▒▓▒{s_hi}▸{rst}"
+    )
+    row3 = f" {s_mid}██{s_dark}▀{rst}  {s_dark}╰─╯{rst}  {s_mid}▀{rst}       {flash_bot}"
+
+    prefix = f"{gun_mid}{flash_mid} "
+    # Visible width of prefix: 1 + 1 + 2 + 7 + 3 + 4 + 1 + 1 + 1 = 21
+    track_w = max(4, w - 21)
+
+    palette = (
+        (255, 225, 220),  # hot tip
+        (255, 110, 100),  # bright core
+        (220, 50, 47),    # Solarized red
+        (170, 42, 42),
+        (125, 48, 52),
+        (98, 70, 74),
+    )
+    tail = len(palette) + 1
+    head = int(phase * (track_w + tail))
+    parts: list[str] = [prefix]
+    for i in range(track_w):
+        dist = head - i
+        if 0 <= dist < len(palette):
+            r, g, b = palette[dist]
+            glyph = "━" if dist <= 2 else "─"
+            parts.append(f"\033[38;2;{r};{g};{b}m{glyph}{rst}")
+        else:
+            parts.append(f"{s_dark}─{rst}")
+    return row1 + "\n" + "".join(parts) + "\n" + row3
+
+
 def _fmt_ctx(tokens: int) -> str:
     return f"{tokens // 1024}k" if tokens >= 1024 and tokens % 1024 == 0 else (f"{tokens / 1000:.1f}k" if tokens >= 1000 else str(tokens))
 
@@ -191,13 +251,76 @@ def _rl_wrap(ansi_str: str) -> str:
 
 def _bot_face(mode: str, ratio: float, st: _Style) -> str:
     if ratio >= 0.60:
-        return st.yellow("[⊙_⊙]")
+        return st.red("[⊙_⊙]")
     if mode == "plan":
-        return st.cyan("[•_•]")
-    return st.cyan("[•‿•]")
+        return st.bold_yellow("[•_•]")
+    return st.bold_blue("[•‿•]")
 
 
-def _print_startup_card(agent: LocalAgent, st: _Style) -> None:
+_ANSI_RX = re.compile(r"\033\[[0-9;]*m")
+
+
+def _ansi_prefix(text: str, cols: int) -> str:
+    """Return the first `cols` visible characters of an ANSI-styled string without breaking escapes."""
+    out: list[str] = []
+    seen = 0
+    pos = 0
+    for m in _ANSI_RX.finditer(text):
+        seg = text[pos:m.start()]
+        if seen + len(seg) >= cols:
+            out.append(seg[: max(0, cols - seen)])
+            out.append("\033[0m")
+            return "".join(out)
+        out.append(seg)
+        out.append(m.group(0))
+        seen += len(seg)
+        pos = m.end()
+    rem = text[pos:]
+    out.append(rem[: max(0, cols - seen)])
+    out.append("\033[0m")
+    return "".join(out)
+
+
+def _laser_print(lines: list[str], st: _Style) -> None:
+    """Quick Solarized Dark horizontal laser-scan reveal (~0.4s) across the banner & card."""
+    max_w = max((len(_ANSI_RX.sub("", ln)) for ln in lines), default=0)
+    if not st.on or max_w == 0:
+        for ln in lines:
+            print(ln)
+        return
+    beam_tail = "\033[38;2;38;139;210m▓\033[0m"   # Solarized blue glow
+    beam_core = "\033[1;38;2;42;161;152m┃\033[0m" # Solarized cyan core
+    beam_tip = "\033[1;38;2;147;161;161m▏\033[0m"  # Solarized base1 edge
+    step = max(2, max_w // 26)
+    n = len(lines)
+    sys.stdout.write("\033[?25l" + ("\n" * n))
+    sys.stdout.flush()
+    try:
+        for col in range(0, max_w + 2, step):
+            sys.stdout.write(f"\033[{n}A")
+            for idx, ln in enumerate(lines):
+                # Subtle diagonal skew so the laser feels dynamic
+                c = max(0, min(max_w, col - idx))
+                shown = _ansi_prefix(ln, c)
+                beam = (beam_tail + beam_core + beam_tip) if 0 < c < max_w else ""
+                sys.stdout.write(f"\r\033[K{shown}{beam}\n")
+            sys.stdout.flush()
+            time.sleep(0.014)
+        sys.stdout.write(f"\033[{n}A")
+        for ln in lines:
+            sys.stdout.write(f"\r\033[K{ln}\n")
+        sys.stdout.flush()
+    except KeyboardInterrupt:
+        sys.stdout.write(f"\033[{n}A")
+        for ln in lines:
+            sys.stdout.write(f"\r\033[K{ln}\n")
+        sys.stdout.flush()
+    finally:
+        sys.stdout.write("\033[?25h")
+        sys.stdout.flush()
+
+
+def _print_startup_card(agent: LocalAgent, st: _Style, animate: bool = False) -> None:
     sprite = _bot_sprite(st)
     w = _term_width(60)
     inner = w - 2
@@ -223,13 +346,19 @@ def _print_startup_card(agent: LocalAgent, st: _Style) -> None:
         bot,
     ]
     print()
-    # Center the 5-line card vertically alongside the 7-line sprite
+    # Center the 5-line card vertically alongside the sprite
     offset = max(0, (len(sprite) - len(card)) // 2)
+    lines = []
     for i in range(max(len(sprite), len(card))):
         pix = sprite[i] if i < len(sprite) else (" " * 20)
         ci = i - offset
         c_line = card[ci] if 0 <= ci < len(card) else ""
-        print(f"  {pix}   {c_line}")
+        lines.append(f"  {pix}   {c_line}")
+    if animate:
+        _laser_print(lines, st)
+    else:
+        for ln in lines:
+            print(ln)
 
 
 def _copy_to_clipboard(text: str) -> tuple[bool, str]:
@@ -376,17 +505,20 @@ def _build_prompt_session(history_path: str, workspace: str):
         completer=_SlashAndFileCompleter(),
         complete_while_typing=True,
         reserve_space_for_menu=7,
+        refresh_interval=0.06,
         style=pt_style,
     )
 
 
-def _read_user_input(prompt_label: str, pt_session=None) -> str:
+def _read_user_input(prompt_label, pt_session=None, rprompt: str = "") -> str:
     """Single-line input with trailing backslash ('\\') multi-line continuation."""
     if pt_session is not None:
         from prompt_toolkit.formatted_text import ANSI
-        first = pt_session.prompt(ANSI(prompt_label))
+        msg = (lambda: ANSI(prompt_label())) if callable(prompt_label) else ANSI(prompt_label)
+        rp = ANSI(rprompt) if rprompt else None
+        first = pt_session.prompt(msg, rprompt=rp)
     else:
-        first = input(prompt_label)
+        first = input(prompt_label() if callable(prompt_label) else prompt_label)
     if not first.rstrip().endswith("\\"):
         return first.strip()
     lines = [first.rstrip()[:-1]]
@@ -785,7 +917,7 @@ def _interactive(agent: LocalAgent) -> None:
     pt_session = _build_prompt_session(hist_path, agent.config.workspace)
     if pt_session is None:
         _setup_readline(hist_path, agent.config.workspace)
-    _print_startup_card(agent, st)
+    _print_startup_card(agent, st, animate=True)
 
     prompt_queue: list[str] = []
     while True:
@@ -801,10 +933,14 @@ def _interactive(agent: LocalAgent) -> None:
             print("\n" + _rule(st))
             print(f"  {st.dim(f'queued · {len(prompt_queue)} left')} {mode_str} {eff_str} {st.bold_blue('❯')} {line}")
         else:
-            print("\n" + _rule(st))
             bot = _bot_face(agent.config.mode, ratio, st)
             raw_prompt = f" {bot} {turn_tag} {meter} {mode_str} {eff_str} {st.bold_blue('❯')} "
-            prompt_label = raw_prompt if pt_session is not None else _rl_wrap(raw_prompt)
+            if pt_session is not None:
+                print()
+                prompt_label = lambda rp=raw_prompt: _laser_rule(st, time.perf_counter()) + "\n" + rp
+            else:
+                print("\n" + _rule(st))
+                prompt_label = _rl_wrap(raw_prompt)
             try:
                 line = _read_user_input(prompt_label, pt_session=pt_session)
             except EOFError:
