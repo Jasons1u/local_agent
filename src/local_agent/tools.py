@@ -9,8 +9,10 @@ import shutil
 import subprocess
 from typing import Callable, Protocol
 
+from .browser import BrowserBackend, PlaywrightBrowser
 from .config import AgentConfig
 from .context import truncate_middle
+from .docs import DocsFetcher, web_search
 from .jobs import JobManager
 from .state import StateStore
 
@@ -244,6 +246,60 @@ def build_tool_schemas(config: AgentConfig) -> list[dict]:
         },
     ]
 
+    if config.enable_docs_tool:
+        if os.environ.get("LOCAL_AGENT_SEARCH_URL", "").strip():
+            tools.append({
+                "type": "function",
+                "function": {
+                    "name": "web_search",
+                    "description": "Quick web search returning top 5 titles, URLs, and snippets (prefer this before guessing URLs).",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {"query": {"type": "string"}},
+                        "required": ["query"],
+                    },
+                },
+            })
+        tools.append({
+            "type": "function",
+            "function": {
+                "name": "lookup_docs",
+                "description": "Fetch and locally cache an official documentation URL or read a local doc file, optionally filtering by query.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "source": {"type": "string", "description": "http(s) URL or local file path"},
+                        "query": {"type": "string", "description": "Optional keywords to focus matching sections"},
+                    },
+                    "required": ["source"],
+                },
+            },
+        })
+
+    if config.enable_browser_tool:
+        tools.append({
+            "type": "function",
+            "function": {
+                "name": "browser",
+                "description": (
+                    "Control an isolated local browser (open, read, click, type, screenshot). "
+                    "Returns numbered interactive elements for click/type."
+                ),
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "action": {"type": "string", "enum": ["open", "read", "click", "type", "screenshot"]},
+                        "url": {"type": "string"},
+                        "element_id": {"type": "string"},
+                        "text": {"type": "string"},
+                        "press_enter": {"type": "boolean"},
+                        "name": {"type": "string"},
+                    },
+                    "required": ["action"],
+                },
+            },
+        })
+
     if config.enable_screen_tool:
         tools.append({
             "type": "function",
@@ -274,6 +330,8 @@ class ToolRuntime:
         screen_provider: ScreenProvider | None = None,
         explore_fn: Callable[[str, str], str] | None = None,
         jobs: JobManager | None = None,
+        docs: DocsFetcher | None = None,
+        browser: BrowserBackend | None = None,
     ):
         self.config = config
         self.state = state
@@ -281,6 +339,8 @@ class ToolRuntime:
         self.screen_provider: ScreenProvider = screen_provider or UnconfiguredScreenProvider()
         self.explore_fn = explore_fn
         self.jobs = jobs or JobManager(os.path.join(self.state.root, "jobs"), self.config.workspace)
+        self.docs = docs or DocsFetcher(os.path.join(self.state.root, "docs_cache"))
+        self.browser: BrowserBackend = browser or PlaywrightBrowser()
         self._last_edit_fingerprint: str | None = None
         self._noop_edit_streak: int = 0
         self._file_hashes: dict[str, str] = {}  # abs_path -> sha256 last seen/written by agent
@@ -329,6 +389,22 @@ class ToolRuntime:
             if not self.explore_fn:
                 return "Error: explore helper is not configured."
             return self.explore_fn(str(args.get("question") or ""), str(args.get("path") or "."))
+        if name == "web_search":
+            if not self.config.enable_docs_tool:
+                return "Error: web_search is disabled (pass --enable-docs)."
+            return web_search(str(args.get("query") or ""))
+        if name == "lookup_docs":
+            if not self.config.enable_docs_tool:
+                return "Error: lookup_docs is disabled (pass --enable-docs)."
+            src = str(args.get("source") or "").strip()
+            q = str(args.get("query") or "")
+            if src.startswith(("http://", "https://")):
+                return self.docs.fetch_url(src, query=q)
+            return self.docs.read_local_doc(self._resolve(src), query=q)
+        if name == "browser":
+            if not self.config.enable_browser_tool:
+                return "Error: browser tool is disabled (pass --enable-browser)."
+            return self.browser.execute(str(args.get("action") or ""), args)
         if name == "screen":
             if not self.config.enable_screen_tool:
                 return "Error: screen tool is disabled (set enable_screen_tool=True)."

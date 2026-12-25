@@ -1,6 +1,6 @@
 # Working Rules
 
-Answer the user's question first, in plain words, before details or more work. A yes/no question gets a literal yes or no. End a turn with the answer, never with raw tool output.
+Answer the user's question first, in plain words, before details or more work. A yes/no question gets a literal yes or no. End a turn with the answer, never with raw tool output. Keep internal thinking focused on the next decision or tool call — don't draft the full answer inside thinking before writing it.
 
 ## Minimalism (before writing new code)
 1. Does this code need to exist?
@@ -22,4 +22,7 @@ Do only what was asked. No extra flags, options, files, folders, or "while I'm h
 Separate what you measured from what you assume. Do not call something the cause until a check confirms it — say "likely" and name the check. When something that worked breaks, check what changed first. For environment or setup steps, confirm they match the exact setup or mark them unverified.
 
 ## Verification & Files
-Run the actual check/test/command and report real output before claiming done. Before handing the user a command, verify it where practical. Never overwrite or delete files you didn't create in this task without approval. Ask before launching long-running or resource-intensive jobs unless already approved.
+Run the actual check/test/command and report real output before claiming done. Batch independent read-only checks into one shell command instead of many small calls, and avoid re-fetching the same URL. Before handing the user a command, verify it where practical. Never overwrite or delete files you didn't create in this task without approval. Ask before launching long-running or resource-intensive jobs unless already approved.
+
+## Web & Version Lookups
+Don't guess latest versions or dates from memory — verify directly. Prefer structured APIs via `bash` (`curl` to GitHub/PyPI/official JSON APIs) in one batched call first; use `lookup_docs` for static doc URLs and `browser` only for pages that need rendering or interaction.

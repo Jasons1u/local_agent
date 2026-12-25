@@ -5,7 +5,7 @@ import subprocess
 from typing import Callable
 
 from .client import LocalLLMClient, parse_tool_calls
-from .config import AgentConfig
+from .config import AgentConfig, resolve_reasoning_effort
 from .context import (
     build_handoff_message,
     build_pinned_system_prompt,
@@ -27,6 +27,14 @@ def _format_tool_banner(name: str, args: dict) -> str:
         return f"search_files: {args.get('pattern', '')!r} in {args.get('path', '.')}"
     if name == "ask_user":
         return "ask_user"
+    if name == "browser":
+        act = args.get("action", "")
+        tgt = args.get("url") or args.get("element_id") or args.get("name") or ""
+        return f"browser: {act} {tgt}".strip()
+    if name == "lookup_docs":
+        return f"lookup_docs: {args.get('source', '')}"
+    if name == "web_search":
+        return f"web_search: {args.get('query', '')!r}"
     return f"{name}({json.dumps(args, ensure_ascii=False)[:100]})"
 
 
@@ -94,6 +102,13 @@ class LocalAgent:
         self._rebuild_system_prefix()
         return f"Switched to {mode.upper()} mode."
 
+    def set_effort(self, effort: str) -> str:
+        """Swap thinking token budget per-request without touching the prompt prefix / KV cache."""
+        norm, budget = resolve_reasoning_effort(effort)
+        self.config.reasoning_effort = norm
+        label = "unlimited" if budget == -1 else ("off" if budget == 0 else f"{budget} tokens")
+        return f"Effort set to {norm} (thinking budget: {label})."
+
     def context_usage(self) -> tuple[int, int, float]:
         used = messages_tokens(self.messages)
         limit = max(1, self.config.context_limit)
@@ -111,6 +126,15 @@ class LocalAgent:
         self.messages.append(ho)
         self.state.log_message(ho, meta={"event": "handoff"})
         return "Cleared chat history and injected fresh structured handover."
+
+    def reset_session(self) -> str:
+        """Clear conversation context and start a fresh session (keeps prior session resumable)."""
+        prev_id = self.state.new_session()
+        self.messages = []
+        self.turn_count = 0
+        self.last_assistant_text = ""
+        self._rebuild_system_prefix()
+        return prev_id
 
     def resume_session(self, session_id: str) -> str:
         hist = self.state.load_session_messages(session_id)
@@ -315,7 +339,10 @@ class LocalAgent:
                 else:
                     summary = _format_tool_banner(tname, targs)
                     self.emit("tool", summary)
-                    result_txt = self.runtime.execute(tname, targs)
+                    try:
+                        result_txt = self.runtime.execute(tname, targs)
+                    except Exception as e:
+                        result_txt = f"Error: tool '{tname}' crashed: {e}"
                     if self.runtime.last_diff:
                         self.emit("diff", self.runtime.last_diff)
                     else:

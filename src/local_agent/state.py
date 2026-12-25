@@ -50,6 +50,16 @@ class StateStore:
         self.session_created_files: set[str] = set()
         self.allowed_patterns: set[str] = self._load_permissions()
 
+    def new_session(self) -> str:
+        """Start a fresh session JSONL log while keeping the previous session on disk."""
+        prev = self.session_id
+        self.session_id = f"{datetime.datetime.now().strftime('%Y%m%d_%H%M%S')}_{uuid.uuid4().hex[:6]}"
+        self.session_path = os.path.join(self.sessions_dir, f"{self.session_id}.jsonl")
+        self.snapshots = []
+        self._active_snapshot = None
+        self.session_created_files = set()
+        return prev
+
     # ---------- Task state (structured handover, fights context rot) ----------
     def load_task_state(self) -> dict:
         if os.path.exists(self.task_state_path):

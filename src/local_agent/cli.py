@@ -13,7 +13,7 @@ import threading
 import time
 
 from .agent import LocalAgent
-from .config import AgentConfig
+from .config import AgentConfig, EFFORT_BUDGETS, resolve_reasoning_effort
 from .context import truncate_middle
 from .eval_runner import run_eval
 
@@ -21,10 +21,37 @@ AT_FILE_RX = re.compile(r"@([A-Za-z0-9_./-]+)")
 CODE_BLOCK_RX = re.compile(r"```(?:[^\n]*)\n(.*?)```", re.S)
 BOLD_RX = re.compile(r"\*\*([^*\n]+)\*\*")
 INLINE_CODE_RX = re.compile(r"`([^`\n]+)`")
-COMMANDS = [
-    "/plan", "/build", "/undo", "/handoff", "/verify",
-    "/resume", "/rewind", "/jobs", "/copy", "/history", "/state", "/status", "/clear", "/help", "/exit",
+COMMAND_SPECS: list[tuple[str, str]] = [
+    ("/plan", "Switch to read-only PLAN mode"),
+    ("/build", "Switch to full BUILD mode"),
+    ("/effort", "Set thinking budget: off | low | med | high | max | N"),
+    ("/undo", "Revert file changes from the last turn"),
+    ("/handoff", "Clear chat & keep task_state + git status"),
+    ("/verify", "Run a fresh-context verification pass"),
+    ("/resume", "Resume a saved session by id"),
+    ("/rewind", "Fork session back before turn n"),
+    ("/jobs", "List, inspect, or kill background jobs"),
+    ("/copy", "Copy last reply (or '/copy code') to clipboard"),
+    ("/history", "Show user prompts in this session"),
+    ("/state", "Print task_state.json"),
+    ("/status", "Show session, mode, effort, context & guard counts"),
+    ("/clear", "Clear screen and start a fresh session"),
+    ("/help", "Show commands and shortcuts"),
+    ("/exit", "Quit local-agent"),
 ]
+COMMANDS = [cmd for cmd, _ in COMMAND_SPECS]
+_SUBARG_SPECS: dict[str, list[tuple[str, str]]] = {
+    "/effort": [
+        ("off", "0 tokens (immediate answer)"),
+        ("low", "128 tokens"),
+        ("medium", "512 tokens (default)"),
+        ("high", "1536 tokens"),
+        ("max", "unlimited (-1)"),
+        ("auto", "omit field (server default)"),
+    ],
+    "/copy": [("code", "Copy last fenced code block")],
+    "/jobs": [("kill", "Terminate a background job by id")],
+}
 
 
 def _use_color() -> bool:
@@ -32,23 +59,27 @@ def _use_color() -> bool:
 
 
 class _Style:
+    """Solarized Dark truecolor palette (falls back to plain text when NO_COLOR / non-TTY)."""
+
     def __init__(self, enabled: bool):
         self.on = enabled
 
     def wrap(self, code: str, text: str) -> str:
         return f"\033[{code}m{text}\033[0m" if self.on else text
 
-    def dim(self, text: str) -> str: return self.wrap("2", text)
-    def dim_italic(self, text: str) -> str: return self.wrap("2;3", text)
-    def bold(self, text: str) -> str: return self.wrap("1", text)
-    def cyan(self, text: str) -> str: return self.wrap("36", text)
-    def bold_cyan(self, text: str) -> str: return self.wrap("1;36", text)
-    def green(self, text: str) -> str: return self.wrap("32", text)
-    def bold_green(self, text: str) -> str: return self.wrap("1;32", text)
-    def red(self, text: str) -> str: return self.wrap("31", text)
-    def yellow(self, text: str) -> str: return self.wrap("33", text)
-    def bold_yellow(self, text: str) -> str: return self.wrap("1;33", text)
-    def bright_blue(self, text: str) -> str: return self.wrap("94", text)
+    def dim(self, text: str) -> str: return self.wrap("38;2;88;110;117", text)          # base01
+    def dim_italic(self, text: str) -> str: return self.wrap("3;38;2;101;123;131", text)  # base00 italic
+    def bold(self, text: str) -> str: return self.wrap("1;38;2;147;161;161", text)      # base1 bold
+    def cyan(self, text: str) -> str: return self.wrap("38;2;42;161;152", text)         # cyan
+    def bold_cyan(self, text: str) -> str: return self.wrap("1;38;2;42;161;152", text)  # cyan bold
+    def green(self, text: str) -> str: return self.wrap("38;2;133;153;0", text)         # green
+    def bold_green(self, text: str) -> str: return self.wrap("1;38;2;133;153;0", text)  # green bold
+    def red(self, text: str) -> str: return self.wrap("38;2;220;50;47", text)           # red
+    def yellow(self, text: str) -> str: return self.wrap("38;2;181;137;0", text)        # yellow
+    def bold_yellow(self, text: str) -> str: return self.wrap("1;38;2;181;137;0", text) # yellow bold
+    def bright_blue(self, text: str) -> str: return self.wrap("38;2;38;139;210", text)  # blue
+    def bold_blue(self, text: str) -> str: return self.wrap("1;38;2;38;139;210", text)  # blue bold
+    def violet(self, text: str) -> str: return self.wrap("38;2;108;113;196", text)      # violet
 
 
 def _term_width(cap: int = 80) -> int:
@@ -171,7 +202,7 @@ def _print_startup_card(agent: LocalAgent, st: _Style) -> None:
     w = _term_width(60)
     inner = w - 2
     title = " local-agent "
-    top = st.dim("╭──") + st.bold_cyan(title) + st.dim("─" * max(1, inner - len(title) - 2) + "╮")
+    top = st.dim("╭──") + st.bold_blue(title) + st.dim("─" * max(1, inner - len(title) - 2) + "╮")
     bot = st.dim("╰" + "─" * inner + "╯")
 
     def row(raw_text: str, styled: str | None = None) -> str:
@@ -244,24 +275,30 @@ def _drain_typeahead() -> list[str]:
     return queued
 
 
+def _list_at_files(prefix: str, workspace: str) -> list[str]:
+    """Return sorted '@relative/path' completion candidates matching prefix."""
+    base_dir, name_pfx = os.path.split(prefix)
+    search_dir = os.path.join(workspace, base_dir) if base_dir else workspace
+    if not os.path.isdir(search_dir):
+        return []
+    out: list[str] = []
+    try:
+        for entry in sorted(os.listdir(search_dir)):
+            if entry.startswith(".") or not entry.startswith(name_pfx):
+                continue
+            rel = os.path.join(base_dir, entry) if base_dir else entry
+            full = os.path.join(search_dir, entry)
+            out.append("@" + rel + ("/" if os.path.isdir(full) else ""))
+    except OSError:
+        return []
+    return out
+
+
 def _completer(text: str, state: int, workspace: str) -> str | None:
     if text.startswith("/"):
         matches = [c for c in COMMANDS if c.startswith(text)]
     elif text.startswith("@"):
-        prefix = text[1:]
-        base_dir, name_pfx = os.path.split(prefix)
-        search_dir = os.path.join(workspace, base_dir) if base_dir else workspace
-        matches = []
-        if os.path.isdir(search_dir):
-            try:
-                for entry in sorted(os.listdir(search_dir)):
-                    if entry.startswith(".") or not entry.startswith(name_pfx):
-                        continue
-                    rel = os.path.join(base_dir, entry) if base_dir else entry
-                    full = os.path.join(search_dir, entry)
-                    matches.append("@" + rel + ("/" if os.path.isdir(full) else ""))
-            except OSError:
-                pass
+        matches = _list_at_files(text[1:], workspace)
     else:
         matches = []
     return matches[state] if state < len(matches) else None
@@ -290,14 +327,75 @@ def _setup_readline(history_path: str, workspace: str) -> None:
         pass
 
 
-def _read_user_input(prompt_label: str) -> str:
+def _build_prompt_session(history_path: str, workspace: str):
+    """Build an inline prompt_toolkit session with live Solarized Dark '/' command & '@file' menus."""
+    if not sys.stdin.isatty() or not sys.stdout.isatty():
+        return None
+    try:
+        from prompt_toolkit import PromptSession
+        from prompt_toolkit.completion import Completer, Completion
+        from prompt_toolkit.history import FileHistory
+        from prompt_toolkit.styles import Style as PTStyle
+    except ImportError:
+        return None
+
+    class _SlashAndFileCompleter(Completer):
+        def get_completions(self, document, complete_event):
+            text = document.text_before_cursor
+            # Sub-argument fill-in (e.g. "/effort low", "/copy code", "/jobs kill")
+            if text.startswith("/") and " " in text:
+                cmd, rest = text.split(" ", 1)
+                if " " not in rest and cmd in _SUBARG_SPECS:
+                    for opt, desc in _SUBARG_SPECS[cmd]:
+                        if opt.startswith(rest):
+                            yield Completion(opt, start_position=-len(rest), display_meta=desc)
+                return
+            # Top-level /command dropdown menu
+            if text.startswith("/"):
+                for cmd, desc in COMMAND_SPECS:
+                    if cmd.startswith(text):
+                        yield Completion(cmd, start_position=-len(text), display_meta=desc)
+                return
+            # Inline @file completion
+            word = document.get_word_before_cursor(WORD=True)
+            if word.startswith("@"):
+                for match in _list_at_files(word[1:], workspace):
+                    yield Completion(match, start_position=-len(word))
+
+    os.makedirs(os.path.dirname(history_path), exist_ok=True)
+    pt_style = PTStyle.from_dict({
+        "completion-menu.completion": "bg:#073642 #839496",
+        "completion-menu.completion.current": "bg:#002b36 #2aa198 bold",
+        "completion-menu.meta.completion": "bg:#073642 #586e75",
+        "completion-menu.meta.completion.current": "bg:#002b36 #93a1a1",
+        "scrollbar.background": "bg:#002b36",
+        "scrollbar.button": "bg:#586e75",
+    })
+    return PromptSession(
+        history=FileHistory(history_path),
+        completer=_SlashAndFileCompleter(),
+        complete_while_typing=True,
+        reserve_space_for_menu=7,
+        style=pt_style,
+    )
+
+
+def _read_user_input(prompt_label: str, pt_session=None) -> str:
     """Single-line input with trailing backslash ('\\') multi-line continuation."""
-    first = input(prompt_label)
+    if pt_session is not None:
+        from prompt_toolkit.formatted_text import ANSI
+        first = pt_session.prompt(ANSI(prompt_label))
+    else:
+        first = input(prompt_label)
     if not first.rstrip().endswith("\\"):
         return first.strip()
     lines = [first.rstrip()[:-1]]
     while True:
-        nxt = input("  ... ")
+        if pt_session is not None:
+            from prompt_toolkit.formatted_text import ANSI
+            nxt = pt_session.prompt(ANSI("  ... "))
+        else:
+            nxt = input("  ... ")
         if nxt.rstrip().endswith("\\"):
             lines.append(nxt.rstrip()[:-1])
         else:
@@ -378,16 +476,20 @@ def _make_emitter(st: _Style):
         sys.stdout.write(st.dim_italic(chunk) if dim_italic else chunk)
         sys.stdout.flush()
 
-    def _flush_content_line(final_nl: bool) -> None:
+    def _flush_content_line(final_nl: bool, unsent: str = "") -> None:
         raw = s["line_buf"]
         s["line_buf"] = ""
         if not raw and not final_nl:
             return
         stripped = raw.strip()
-        if st.on:
-            # Replace the just-streamed plain line cleanly in place with styled text
-            sys.stdout.write("\r\033[K")
+        prefix = st.bold_green("● ") if s.get("first_line") else ""
+        # Only rewrite in place when the line fits on one terminal row (avoids duplicate wrapped lines)
+        cols = shutil.get_terminal_size((80, 24)).columns
+        pad = 4 if s["in_code"] else (2 if s.get("first_line") else 0)
+        single_row = (len(raw) + pad) < cols
         if stripped.startswith("```"):
+            if st.on and single_row:
+                sys.stdout.write("\r\033[K")
             if not s["in_code"]:
                 lang = stripped[3:].strip()
                 tag = f" {lang}" if lang else ""
@@ -397,11 +499,16 @@ def _make_emitter(st: _Style):
                 sys.stdout.write(st.dim("  ╰─") + ("\n" if final_nl else ""))
                 s["in_code"] = False
         elif s["in_code"]:
-            sys.stdout.write(st.dim("  │ ") + st.cyan(raw) + ("\n" if final_nl else ""))
+            if st.on and single_row:
+                sys.stdout.write("\r\033[K" + st.dim("  │ ") + st.cyan(raw) + ("\n" if final_nl else ""))
+            else:
+                sys.stdout.write(unsent + ("\n" if final_nl else ""))
         else:
-            prefix = st.bold_green("● ") if s.get("first_line") else ""
+            if st.on and single_row:
+                sys.stdout.write("\r\033[K" + prefix + _style_inline_md(raw, st) + ("\n" if final_nl else ""))
+            else:
+                sys.stdout.write(unsent + ("\n" if final_nl else ""))
             s["first_line"] = False
-            sys.stdout.write(prefix + _style_inline_md(raw, st) + ("\n" if final_nl else ""))
         sys.stdout.flush()
 
     def _end_stream() -> None:
@@ -468,10 +575,10 @@ def _make_emitter(st: _Style):
             if "\n" in text:
                 parts = text.split("\n")
                 s["line_buf"] += parts[0]
-                _flush_content_line(final_nl=True)
+                _flush_content_line(final_nl=True, unsent=parts[0])
                 for mid in parts[1:-1]:
                     s["line_buf"] = mid
-                    _flush_content_line(final_nl=True)
+                    _flush_content_line(final_nl=True, unsent=mid)
                 s["line_buf"] = parts[-1]
                 if parts[-1]:
                     sys.stdout.write(parts[-1])
@@ -547,29 +654,159 @@ def expand_at_files(prompt: str, workspace: str) -> str:
     return prompt + "".join(extras)
 
 
+def _handle_slash_command(
+    line: str,
+    agent: LocalAgent,
+    st: _Style,
+    emit,
+    prompt_queue: list[str],
+    used: int,
+    limit: int,
+    ratio: float,
+) -> str:
+    """Dispatch built-in slash commands. Returns 'exit', 'handled', or 'prompt'."""
+    if line in ("/exit", "/quit"):
+        return "exit"
+    if line == "/clear":
+        prev_id = agent.reset_session()
+        prompt_queue.clear()
+        if sys.stdout.isatty():
+            sys.stdout.write("\033[2J\033[H")
+            sys.stdout.flush()
+        _print_startup_card(agent, st)
+        print(st.dim(f"  Cleared context (previous session: /resume {prev_id})"))
+        return "handled"
+    if line == "/help":
+        print(st.dim("  Commands:  " + " ".join(COMMANDS)))
+        print(st.dim("  Shortcuts: Type / for command menu · Tab fills in · Up/Down history · trailing \\ = multiline · Ctrl+C cancels reply"))
+        return "handled"
+    if line in ("/copy", "/copy code"):
+        src = agent.last_assistant_text
+        if not src:
+            print("Nothing to copy yet.")
+            return "handled"
+        payload = _extract_last_code_block(src) if line.endswith("code") else src
+        if not payload:
+            print("No code block found in last reply.")
+            return "handled"
+        _, msg = _copy_to_clipboard(payload)
+        print(st.dim(f"  {msg}"))
+        return "handled"
+    if line.startswith("/jobs"):
+        parts = line.split()
+        if len(parts) == 1:
+            print(agent.runtime.execute("job_status", {"action": "list"}))
+        elif len(parts) == 2:
+            print(agent.runtime.execute("job_status", {"action": "status", "job_id": parts[1]}))
+        elif len(parts) == 3 and parts[1] == "kill":
+            print(agent.runtime.execute("job_status", {"action": "kill", "job_id": parts[2]}))
+        else:
+            print("Usage: /jobs | /jobs <id> | /jobs kill <id>")
+        return "handled"
+    if line.startswith("/rewind"):
+        arg = line[len("/rewind"):].strip()
+        if not arg:
+            turns = agent.list_user_turns()
+            if not turns:
+                print("No turns to rewind.")
+            else:
+                for num, _, prev in turns:
+                    print(f"  {num:>2}. {prev}")
+                print(st.dim("  Use /rewind <n> to fork before turn n (keeps current session file)."))
+        else:
+            try:
+                print(agent.rewind_to_turn(int(arg)))
+            except ValueError:
+                print("Usage: /rewind <turn_number>")
+        return "handled"
+    if line == "/history":
+        print(_format_user_history(agent.messages))
+        return "handled"
+    if line == "/plan":
+        print(st.yellow(agent.set_mode("plan")))
+        return "handled"
+    if line == "/build":
+        print(st.cyan(agent.set_mode("build")))
+        return "handled"
+    if line.startswith("/effort"):
+        arg = line[len("/effort"):].strip()
+        if not arg:
+            norm, budget = resolve_reasoning_effort(agent.config.reasoning_effort) if agent.config.reasoning_effort != "auto" else ("auto", None)
+            b_txt = "server default" if budget is None else ("unlimited" if budget == -1 else ("off" if budget == 0 else f"{budget} tokens"))
+            opts = ", ".join(f"{k}={v}" for k, v in EFFORT_BUDGETS.items())
+            print(f"Effort: {norm} ({b_txt})")
+            print(st.dim(f"  Options: {opts} (or any integer >= -1)"))
+        else:
+            try:
+                print(st.cyan(agent.set_effort(arg)))
+            except ValueError as e:
+                print(str(e))
+        return "handled"
+    if line == "/undo":
+        print(agent.undo())
+        return "handled"
+    if line.startswith("/handoff"):
+        print(agent.handoff(next_step=line[len("/handoff"):].strip()))
+        return "handled"
+    if line == "/verify":
+        try:
+            emit("assistant", agent.verify_fresh())
+        except KeyboardInterrupt:
+            emit("warn", "Cancelled /verify.")
+        return "handled"
+    if line.startswith("/resume"):
+        sid = line[len("/resume"):].strip()
+        if not sid:
+            print("Sessions:", ", ".join(agent.state.list_sessions()[-10:]) or "(none)")
+        else:
+            try:
+                print(agent.resume_session(sid))
+            except FileNotFoundError as e:
+                print(str(e))
+        return "handled"
+    if line == "/state":
+        print(json.dumps(agent.state.load_task_state(), indent=2))
+        return "handled"
+    if line == "/status":
+        print(
+            f"session={agent.state.session_id} mode={agent.config.mode} effort={agent.config.reasoning_effort} "
+            f"edit={agent.config.edit_mode} turns={agent.turn_count} ctx={used}/{limit} ({ratio*100:.0f}%) "
+            f"memory={len(agent.loaded_memory_files)} guards={len(agent.custom_confirm_patterns)}"
+        )
+        return "handled"
+    return "prompt"
+
+
 def _interactive(agent: LocalAgent) -> None:
     st = _Style(_use_color())
     emit = _make_emitter(st)
     agent.emit = emit
-    _setup_readline(os.path.join(agent.state.root, "cli_history"), agent.config.workspace)
+    hist_path = os.path.join(agent.state.root, "cli_history")
+    pt_session = _build_prompt_session(hist_path, agent.config.workspace)
+    if pt_session is None:
+        _setup_readline(hist_path, agent.config.workspace)
     _print_startup_card(agent, st)
 
     prompt_queue: list[str] = []
     while True:
         used, limit, ratio = agent.context_usage()
-        mode_str = st.bold_yellow("PLAN") if agent.config.mode == "plan" else st.bold_cyan("BUILD")
+        mode_str = st.bold_yellow("PLAN") if agent.config.mode == "plan" else st.bold_blue("BUILD")
+        eff_raw = agent.config.reasoning_effort
+        eff_short = "med" if eff_raw == "medium" else (f"{eff_raw}t" if eff_raw.isdigit() else eff_raw)
+        eff_str = st.violet(eff_short)
         meter = _ctx_bar(ratio, st)
         turn_tag = st.dim(f"t{agent.turn_count + 1}")
         if prompt_queue:
             line = prompt_queue.pop(0)
             print("\n" + _rule(st))
-            print(f"  {st.dim(f'queued · {len(prompt_queue)} left')} {mode_str} {st.bold_cyan('❯')} {line}")
+            print(f"  {st.dim(f'queued · {len(prompt_queue)} left')} {mode_str} {eff_str} {st.bold_blue('❯')} {line}")
         else:
             print("\n" + _rule(st))
             bot = _bot_face(agent.config.mode, ratio, st)
-            prompt_label = _rl_wrap(f" {bot} {turn_tag} {meter} {mode_str} {st.bold_cyan('❯')} ")
+            raw_prompt = f" {bot} {turn_tag} {meter} {mode_str} {eff_str} {st.bold_blue('❯')} "
+            prompt_label = raw_prompt if pt_session is not None else _rl_wrap(raw_prompt)
             try:
-                line = _read_user_input(prompt_label)
+                line = _read_user_input(prompt_label, pt_session=pt_session)
             except EOFError:
                 print("\nExiting.")
                 break
@@ -578,89 +815,10 @@ def _interactive(agent: LocalAgent) -> None:
                 continue
         if not line:
             continue
-        if line in ("/exit", "/quit"):
+        action = _handle_slash_command(line, agent, st, emit, prompt_queue, used, limit, ratio)
+        if action == "exit":
             break
-        if line == "/clear":
-            if sys.stdout.isatty():
-                sys.stdout.write("\033[2J\033[H")
-                sys.stdout.flush()
-            _print_startup_card(agent, st)
-            continue
-        if line == "/help":
-            print(st.dim("  Commands:  /plan /build /undo /handoff /verify /resume [id] /rewind [n] /jobs [id|kill id] /copy [code] /history /state /status /clear /exit"))
-            print(st.dim("  Shortcuts: Tab completes /commands & @files · Up/Down recalls history · trailing \\ = multiline · Ctrl+C cancels reply · type ahead while streaming to queue"))
-            continue
-        if line == "/copy" or line == "/copy code":
-            src = agent.last_assistant_text
-            if not src:
-                print("Nothing to copy yet."); continue
-            payload = _extract_last_code_block(src) if line.endswith("code") else src
-            if not payload:
-                print("No code block found in last reply."); continue
-            _, msg = _copy_to_clipboard(payload)
-            print(st.dim(f"  {msg}")); continue
-        if line.startswith("/jobs"):
-            parts = line.split()
-            if len(parts) == 1:
-                print(agent.runtime.execute("job_status", {"action": "list"}))
-            elif len(parts) == 2:
-                print(agent.runtime.execute("job_status", {"action": "status", "job_id": parts[1]}))
-            elif len(parts) == 3 and parts[1] == "kill":
-                print(agent.runtime.execute("job_status", {"action": "kill", "job_id": parts[2]}))
-            else:
-                print("Usage: /jobs | /jobs <id> | /jobs kill <id>")
-            continue
-        if line.startswith("/rewind"):
-            arg = line[len("/rewind"):].strip()
-            if not arg:
-                turns = agent.list_user_turns()
-                if not turns:
-                    print("No turns to rewind.")
-                else:
-                    for num, _, prev in turns:
-                        print(f"  {num:>2}. {prev}")
-                    print(st.dim("  Use /rewind <n> to fork before turn n (keeps current session file)."))
-            else:
-                try:
-                    print(agent.rewind_to_turn(int(arg)))
-                except ValueError:
-                    print("Usage: /rewind <turn_number>")
-            continue
-        if line == "/history":
-            print(_format_user_history(agent.messages)); continue
-        if line == "/plan":
-            print(st.yellow(agent.set_mode("plan"))); continue
-        if line == "/build":
-            print(st.cyan(agent.set_mode("build"))); continue
-        if line == "/undo":
-            print(agent.undo()); continue
-        if line.startswith("/handoff"):
-            nxt = line[len("/handoff"):].strip()
-            print(agent.handoff(next_step=nxt)); continue
-        if line == "/verify":
-            try:
-                emit("assistant", agent.verify_fresh())
-            except KeyboardInterrupt:
-                emit("warn", "Cancelled /verify.")
-            continue
-        if line.startswith("/resume"):
-            sid = line[len("/resume"):].strip()
-            if not sid:
-                print("Sessions:", ", ".join(agent.state.list_sessions()[-10:]) or "(none)")
-            else:
-                try:
-                    print(agent.resume_session(sid))
-                except FileNotFoundError as e:
-                    print(str(e))
-            continue
-        if line == "/state":
-            print(json.dumps(agent.state.load_task_state(), indent=2)); continue
-        if line == "/status":
-            print(
-                f"session={agent.state.session_id} mode={agent.config.mode} edit={agent.config.edit_mode} "
-                f"turns={agent.turn_count} ctx={used}/{limit} ({ratio*100:.0f}%) "
-                f"memory={len(agent.loaded_memory_files)} guards={len(agent.custom_confirm_patterns)}"
-            )
+        if action == "handled":
             continue
 
         expanded = expand_at_files(line, agent.config.workspace)
@@ -686,9 +844,12 @@ def main() -> None:
     parser.add_argument("--model", default=None)
     parser.add_argument("--workspace", default=os.getcwd())
     parser.add_argument("--mode", choices=["plan", "build"], default="build")
+    parser.add_argument("--effort", default="medium", help="Thinking effort: off, low, med, high, max, auto, or token budget int")
     parser.add_argument("--edit-mode", choices=["exact", "hashline"], default="exact")
     parser.add_argument("--context-limit", type=int, default=None, help="Override detected server context limit")
     parser.add_argument("--no-stream", action="store_true", help="Disable live token streaming")
+    parser.add_argument("--enable-docs", action="store_true", help="Enable owned local docs fetcher/cache")
+    parser.add_argument("--enable-browser", action="store_true", help="Enable isolated local Playwright browser tool")
     parser.add_argument("--enable-screen", action="store_true", help="Enable future screen tool stub")
     sub = parser.add_subparsers(dest="cmd")
 
@@ -699,10 +860,14 @@ def main() -> None:
     ev.add_argument("--with-agents-md", action="store_true")
 
     args = parser.parse_args()
+    norm_effort = "auto" if args.effort.strip().lower() == "auto" else resolve_reasoning_effort(args.effort)[0]
     cfg = AgentConfig(
         workspace=os.path.abspath(args.workspace),
         mode=args.mode,
         edit_mode=args.edit_mode,
+        reasoning_effort=norm_effort,
+        enable_docs_tool=args.enable_docs,
+        enable_browser_tool=args.enable_browser,
         enable_screen_tool=args.enable_screen,
     )
     if args.url:

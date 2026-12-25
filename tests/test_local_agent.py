@@ -87,7 +87,8 @@ class TestLocalAgent(unittest.TestCase):
         # Reject invalid Python syntax before writing
         bad = self.rt.execute("edit_file", {"path": "demo.py", "old_string": "return a + b", "new_string": "return a + ("})
         self.assertIn("Rejected edit", bad)
-        self.assertIn("return a + b", open(target).read())
+        with open(target, encoding="utf-8") as f:
+            self.assertIn("return a + b", f.read())
 
         # Valid edit
         ok = self.rt.execute("edit_file", {"path": "demo.py", "old_string": "return a + b", "new_string": "return a + b + 0"})
@@ -101,19 +102,23 @@ class TestLocalAgent(unittest.TestCase):
 
     def test_undo_restores_modified_file(self):
         target = os.path.join(self.ws, "orig.py")
-        open(target, "w").write("x = 1\n")
+        with open(target, "w", encoding="utf-8") as f:
+            f.write("x = 1\n")
         self.state.begin_turn_snapshot(1)
         self.rt.execute("edit_file", {"path": "orig.py", "old_string": "x = 1", "new_string": "x = 99"})
         self.state.finish_turn_snapshot()
-        self.assertEqual(open(target).read(), "x = 99\n")
+        with open(target, encoding="utf-8") as f:
+            self.assertEqual(f.read(), "x = 99\n")
         ok, _ = self.state.undo_last_turn()
         self.assertTrue(ok)
-        self.assertEqual(open(target).read(), "x = 1\n")
+        with open(target, encoding="utf-8") as f:
+            self.assertEqual(f.read(), "x = 1\n")
 
     def test_hashline_edit_and_stale_rejection(self):
         self.cfg.edit_mode = "hashline"
         target = os.path.join(self.ws, "h.py")
-        open(target, "w").write("a = 1\nb = 2\n")
+        with open(target, "w", encoding="utf-8") as f:
+            f.write("a = 1\nb = 2\n")
         r = self.rt.execute("read_file", {"path": "h.py"})
         h1 = line_hash("a = 1")
         self.assertIn(f"1#{h1}| a = 1", r)
@@ -125,11 +130,13 @@ class TestLocalAgent(unittest.TestCase):
         # Valid anchor succeeds
         ok = self.rt.execute("edit_file", {"path": "h.py", "start_anchor": f"1#{h1}", "end_anchor": f"1#{h1}", "new_content": "a = 10"})
         self.assertIn("Edited h.py", ok)
-        self.assertEqual(open(target).read(), "a = 10\nb = 2\n")
+        with open(target, encoding="utf-8") as f:
+            self.assertEqual(f.read(), "a = 10\nb = 2\n")
 
     def test_noop_loop_detection(self):
         target = os.path.join(self.ws, "loop.py")
-        open(target, "w").write("x = 1\n")
+        with open(target, "w", encoding="utf-8") as f:
+            f.write("x = 1\n")
         args = {"path": "loop.py", "old_string": "missing", "new_string": "y = 2"}
         r1 = self.rt.execute("edit_file", args)
         r2 = self.rt.execute("edit_file", args)
@@ -199,7 +206,8 @@ class TestLocalAgent(unittest.TestCase):
         self.assertEqual(rt2.execute("screen", {"action": "screenshot"}), "mock_screen:screenshot")
 
     def test_at_file_expansion_and_eval_loader(self):
-        open(os.path.join(self.ws, "note.txt"), "w").write("hello world")
+        with open(os.path.join(self.ws, "note.txt"), "w", encoding="utf-8") as f:
+            f.write("hello world")
         exp = expand_at_files("check @note.txt please", self.ws)
         self.assertIn("hello world", exp)
 
@@ -253,14 +261,25 @@ class TestLocalAgent(unittest.TestCase):
             f.write("pass\n")
         self.assertEqual(_completer("@sam", 0, self.ws), "@sample_file.py")
         colored = _colorize_diff("@@ -1 +1 @@\n-old\n+new\n", _Style(True))
-        self.assertIn("\033[32m+new\033[0m", colored)
-        self.assertIn("\033[31m-old\033[0m", colored)
+        self.assertIn("\033[38;2;133;153;0m+new\033[0m", colored)
+        self.assertIn("\033[38;2;220;50;47m-old\033[0m", colored)
 
-        from local_agent.cli import _ctx_bar, _fmt_ctx, _style_inline_md
+        from local_agent.cli import COMMANDS, _build_prompt_session, _ctx_bar, _fmt_ctx, _style_inline_md
         self.assertEqual(_fmt_ctx(65536), "64k")
         self.assertIn("25%", _ctx_bar(0.25, _Style(False)))
-        self.assertIn("\033[36mfoo()\033[0m", _style_inline_md("call `foo()` now", _Style(True)))
-        self.assertIn("\033[1mhi\033[0m", _style_inline_md("say **hi**", _Style(True)))
+        self.assertIn("\033[38;2;42;161;152mfoo()\033[0m", _style_inline_md("call `foo()` now", _Style(True)))
+        self.assertIn("\033[1;38;2;147;161;161mhi\033[0m", _style_inline_md("say **hi**", _Style(True)))
+
+        from unittest.mock import patch
+        from prompt_toolkit.document import Document
+        with patch("sys.stdin.isatty", return_value=True), patch("sys.stdout.isatty", return_value=True):
+            sess = _build_prompt_session(os.path.join(self.ws, "hist"), self.ws)
+        self.assertIsNotNone(sess)
+        comp = sess.completer
+        self.assertEqual([c.text for c in comp.get_completions(Document("/"), None)], COMMANDS)
+        self.assertEqual([c.text for c in comp.get_completions(Document("/ef"), None)], ["/effort"])
+        self.assertIn("low", [c.text for c in comp.get_completions(Document("/effort "), None)])
+        self.assertEqual([c.text for c in comp.get_completions(Document("/copy "), None)], ["code"])
 
     def test_background_jobs_and_plan_guard(self):
         import time
@@ -327,12 +346,137 @@ class TestLocalAgent(unittest.TestCase):
         self.assertIn("changed externally", rej_edit)
         rej_write = self.rt.execute("write_file", {"path": "mod.py", "content": "x = 0\n"})
         self.assertIn("changed externally", rej_write)
-        self.assertIn("hand edit", open(target, encoding="utf-8").read())
+        with open(target, encoding="utf-8") as f:
+            self.assertIn("hand edit", f.read())
 
         # After re-reading, edit succeeds cleanly
         self.rt.execute("read_file", {"path": "mod.py"})
         ok = self.rt.execute("edit_file", {"path": "mod.py", "old_string": "return x + 999", "new_string": "return x + 1000"})
         self.assertIn("Edited mod.py", ok)
+
+    def test_owned_docs_and_browser_guards(self):
+        from local_agent.docs import DocsFetcher, html_to_text
+
+        txt = html_to_text("<html><script>bad()</script><h1>API</h1><p>Use flag --fast for speed.</p><p>Unrelated text.</p></html>")
+        self.assertNotIn("bad()", txt)
+        self.assertIn("--fast", txt)
+
+        doc_fp = os.path.join(self.ws, "guide.md")
+        with open(doc_fp, "w", encoding="utf-8") as f:
+            f.write("# Setup\n\nInstall deps first.\n\n# Tuning\n\nUse batch_size=4 for memory balance.\n")
+        docs = DocsFetcher(os.path.join(self.ws, ".agent_state", "docs_cache"))
+        found = docs.read_local_doc(doc_fp, query="batch_size")
+        self.assertIn("batch_size=4", found)
+        self.assertNotIn("Install deps", found)
+
+        # Disabled by default
+        self.assertIn("disabled", self.rt.execute("lookup_docs", {"source": "guide.md"}).lower())
+        self.assertIn("disabled", self.rt.execute("browser", {"action": "open", "url": "https://example.com"}).lower())
+
+        # Browser guards: plan blocks click/type; build confirms click/type unless allowed
+        self.assertEqual(check_tool_call("browser", {"action": "click", "element_id": "1"}, mode="plan").action, "block")
+        self.assertEqual(check_tool_call("browser", {"action": "read"}, mode="plan").action, "allow")
+        self.assertEqual(check_tool_call("browser", {"action": "click", "element_id": "1"}, mode="build").action, "confirm")
+        self.assertEqual(
+            check_tool_call("browser", {"action": "click", "element_id": "1"}, mode="build", allowed_patterns={"browser_click"}).action,
+            "allow",
+        )
+
+        # Mocked browser backend works when enabled
+        class MockBrowser:
+            def execute(self, action, params):
+                return f"mock_browser:{action}:{params.get('url', '')}"
+            def close(self):
+                pass
+
+        self.cfg.enable_docs_tool = True
+        self.cfg.enable_browser_tool = True
+        rt2 = ToolRuntime(self.cfg, self.state, docs=docs, browser=MockBrowser())
+        self.assertIn("batch_size=4", rt2.execute("lookup_docs", {"source": "guide.md", "query": "batch_size"}))
+        self.assertEqual(rt2.execute("browser", {"action": "open", "url": "https://example.com"}), "mock_browser:open:https://example.com")
+
+        # web_search requires LOCAL_AGENT_SEARCH_URL and is hidden from schemas when unset
+        from unittest.mock import patch
+        from local_agent.docs import web_search
+        from local_agent.tools import build_tool_schemas
+
+        with patch.dict(os.environ, {"LOCAL_AGENT_SEARCH_URL": ""}):
+            names = {t["function"]["name"] for t in build_tool_schemas(self.cfg)}
+            self.assertNotIn("web_search", names)
+            self.assertIn("lookup_docs", names)
+            self.assertIn("LOCAL_AGENT_SEARCH_URL", web_search("example"))
+        with patch.dict(os.environ, {"LOCAL_AGENT_SEARCH_URL": "http://127.0.0.1:8888/search"}):
+            names = {t["function"]["name"] for t in build_tool_schemas(self.cfg)}
+            self.assertIn("web_search", names)
+
+    def test_browser_snapshot_retries_on_navigation_and_tool_crash_isolated(self):
+        from local_agent.browser import PlaywrightBrowser
+
+        class FlakyPage:
+            def __init__(self):
+                self.n = 0
+            def wait_for_load_state(self, state, timeout=5000):
+                pass
+            def wait_for_timeout(self, ms):
+                pass
+            def evaluate(self, js):
+                self.n += 1
+                if self.n == 1:
+                    raise RuntimeError("Page.evaluate: Execution context was destroyed, most likely because of a navigation")
+                return {"title": "Docs", "url": "https://example.com/latest", "items": ['[1] link "Home"'], "text": "Welcome"}
+
+        pw = PlaywrightBrowser()
+        page = FlakyPage()
+        snap = pw._snapshot(page)
+        self.assertIn("Title: Docs", snap)
+        self.assertEqual(page.n, 2)
+
+        # Agent isolates a crashing tool instead of aborting the whole turn
+        llm = FakeLLM([
+            {"role": "assistant", "content": "", "tool_calls": [{"id": "x1", "function": {"name": "bash", "arguments": '{"command":"ok"}'}}]},
+            {"role": "assistant", "content": "Recovered after tool error."},
+        ])
+        agent = LocalAgent(self.cfg, llm_client=llm, state=self.state, emit_fn=lambda k, t: None)
+        agent.runtime.execute = lambda name, args: (_ for _ in ()).throw(RuntimeError("boom"))
+        out = agent.run_turn("Do something")
+        self.assertEqual(out, "Recovered after tool error.")
+
+    def test_effort_budget_switching_in_payload(self):
+        from local_agent.client import LocalLLMClient
+
+        agent = LocalAgent(self.cfg, llm_client=FakeLLM([]), state=self.state, emit_fn=lambda k, t: None)
+        client = LocalLLMClient(self.cfg)
+        self.assertEqual(client._build_payload([], None, None, None, False)["reasoning_budget_tokens"], 512)
+
+        self.assertIn("off", agent.set_effort("off"))
+        self.assertEqual(client._build_payload([], None, None, None, False)["reasoning_budget_tokens"], 0)
+        self.assertIn("1536", agent.set_effort("high"))
+        self.assertEqual(client._build_payload([], None, None, None, False)["reasoning_budget_tokens"], 1536)
+        self.assertIn("unlimited", agent.set_effort("max"))
+        self.assertEqual(client._build_payload([], None, None, None, False)["reasoning_budget_tokens"], -1)
+        agent.set_effort("300")
+        self.assertEqual(client._build_payload([], None, None, None, False)["reasoning_budget_tokens"], 300)
+        with self.assertRaises(ValueError):
+            agent.set_effort("turbo")
+        self.cfg.reasoning_effort = "auto"
+        self.assertNotIn("reasoning_budget_tokens", client._build_payload([], None, None, None, False))
+
+    def test_reset_session_clears_context_and_keeps_previous(self):
+        llm = FakeLLM([{"role": "assistant", "content": "Hello!"}])
+        agent = LocalAgent(self.cfg, llm_client=llm, state=self.state, emit_fn=lambda k, t: None)
+        agent.run_turn("Remember this long message " + ("x" * 800))
+        used_before, _, _ = agent.context_usage()
+        old_id = agent.state.session_id
+        self.assertGreater(agent.turn_count, 0)
+
+        prev = agent.reset_session()
+        used_after, _, _ = agent.context_usage()
+        self.assertEqual(prev, old_id)
+        self.assertNotEqual(agent.state.session_id, old_id)
+        self.assertEqual(agent.turn_count, 0)
+        self.assertEqual(len(agent.messages), 1)
+        self.assertEqual(agent.messages[0]["role"], "system")
+        self.assertLess(used_after, used_before)
 
 
 if __name__ == "__main__":

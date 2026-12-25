@@ -2,6 +2,34 @@
 from dataclasses import dataclass, field
 import os
 
+EFFORT_BUDGETS: dict[str, int] = {
+    "off": 0,
+    "low": 128,
+    "medium": 512,
+    "high": 1536,
+    "max": -1,
+}
+_EFFORT_ALIASES: dict[str, str] = {"none": "off", "med": "medium", "unlimited": "max"}
+
+
+def resolve_reasoning_effort(value: str) -> tuple[str, int]:
+    """Normalize an effort name ('off'|'low'|'med'|'high'|'max') or integer token budget."""
+    key = str(value or "").strip().lower()
+    key = _EFFORT_ALIASES.get(key, key)
+    if key in EFFORT_BUDGETS:
+        return key, EFFORT_BUDGETS[key]
+    try:
+        num = int(key)
+    except ValueError as e:
+        raise ValueError("Use off, low, med, high, max, or a token budget integer (>= -1).") from e
+    if num < -1:
+        raise ValueError("Token budget must be >= -1 (-1 = unlimited, 0 = off).")
+    if num == -1:
+        return "max", -1
+    if num == 0:
+        return "off", 0
+    return str(num), num
+
 
 @dataclass
 class AgentConfig:
@@ -12,6 +40,7 @@ class AgentConfig:
     temperature: float = 0.0
     repeat_penalty: float = 1.15
     max_tokens: int = 2048
+    reasoning_effort: str = "medium"   # off | low | medium | high | max | auto | <int tokens>
     context_limit: int = 65536
     request_timeout_s: float = 300.0
 
@@ -22,8 +51,9 @@ class AgentConfig:
     max_steps_per_turn: int = 25
     handoff_warn_ratio: float = 0.60   # nudge /handoff before context rot sets in
     auto_lint: bool = True             # run ruff (if available) or Python AST check after edits
+    enable_docs_tool: bool = False     # owned local doc fetcher/cache (zero telemetry)
+    enable_browser_tool: bool = False  # owned isolated Playwright wrapper
     enable_screen_tool: bool = False   # placeholder for future screenshot/GUI control backend
-    enable_web_tools: bool = False     # off by default for offline/local-first runs
     # Optional untracked JSON file mapping pattern_key -> regex string for bash confirmations
     guards_file: str = field(
         default_factory=lambda: os.environ.get(
@@ -41,6 +71,6 @@ class AgentConfig:
     # Tool output limits (SWE-agent ACI discipline)
     read_page_lines: int = 150
     bash_timeout_s: int = 120
-    max_output_chars: int = 4000
+    max_output_chars: int = 14000
     search_max_matches: int = 40
     max_tool_json_retries: int = 2

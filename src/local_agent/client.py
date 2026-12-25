@@ -6,7 +6,7 @@ from typing import Callable
 import urllib.error
 import urllib.request
 
-from .config import AgentConfig
+from .config import AgentConfig, resolve_reasoning_effort
 
 # Process-wide lock so concurrent calls never thrash a single local llama-server slot
 _SLOT_LOCK = threading.Lock()
@@ -36,6 +36,10 @@ class LocalLLMClient:
         if tools:
             payload["tools"] = tools
             payload["tool_choice"] = "auto"
+        eff = (self.config.reasoning_effort or "").strip().lower()
+        if eff and eff != "auto":
+            _, budget = resolve_reasoning_effort(eff)
+            payload["reasoning_budget_tokens"] = budget
         return payload
 
     def detect_model(self) -> str | None:
@@ -154,6 +158,8 @@ class LocalLLMClient:
                     slot["id"] = tc["id"]
                 fn = tc.get("function") or {}
                 if fn.get("name"):
+                    if not slot["function"]["name"] and tool_acc and len(tool_acc) > 1:
+                        emit("tool_delta", ", ")
                     slot["function"]["name"] += fn["name"]
                     if first_token_s is None:
                         first_token_s = time.perf_counter() - t0

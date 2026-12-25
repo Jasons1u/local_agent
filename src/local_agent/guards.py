@@ -55,6 +55,8 @@ def check_tool_call(
             return GuardDecision("block", "Blocked screen input action in PLAN mode.")
         if tool_name == "job_status" and args.get("action") == "kill":
             return GuardDecision("block", "Blocked killing a background job in PLAN mode.")
+        if tool_name == "browser" and args.get("action") in ("click", "type"):
+            return GuardDecision("block", "Blocked browser click/type action in PLAN mode.")
         if tool_name == "bash":
             cmd = str(args.get("command") or "")
             if MUTATING_BASH_RX.search(cmd):
@@ -63,6 +65,18 @@ def check_tool_call(
                     "Blocked potentially mutating bash command in PLAN mode. "
                     "Use read-only inspection commands or ask the user to switch to /build.",
                 )
+
+    if tool_name == "browser":
+        act = str(args.get("action") or "")
+        if act in ("click", "type"):
+            key = f"browser_{act}"
+            if key not in allowed:
+                return GuardDecision(
+                    "confirm",
+                    f"Browser '{act}' action on element {args.get('element_id', '?')} — confirm before interacting: {str(args.get('text', ''))[:60]}",
+                    pattern_key=key,
+                )
+        return GuardDecision("allow")
 
     if tool_name != "bash":
         return GuardDecision("allow")
