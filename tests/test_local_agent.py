@@ -369,9 +369,13 @@ class TestLocalAgent(unittest.TestCase):
         self.assertIn("batch_size=4", found)
         self.assertNotIn("Install deps", found)
 
-        # Disabled by default
-        self.assertIn("disabled", self.rt.execute("lookup_docs", {"source": "guide.md"}).lower())
-        self.assertIn("disabled", self.rt.execute("browser", {"action": "open", "url": "https://example.com"}).lower())
+        # Enabled by default; explicitly disabling blocks calls
+        self.assertTrue(self.cfg.enable_docs_tool)
+        self.assertTrue(self.cfg.enable_browser_tool)
+        off_cfg = AgentConfig(workspace=self.ws, enable_docs_tool=False, enable_browser_tool=False)
+        rt_off = ToolRuntime(off_cfg, self.state)
+        self.assertIn("disabled", rt_off.execute("lookup_docs", {"source": "guide.md"}).lower())
+        self.assertIn("disabled", rt_off.execute("browser", {"action": "open", "url": "https://example.com"}).lower())
 
         # Browser guards: plan blocks click/type; build confirms click/type unless allowed
         self.assertEqual(check_tool_call("browser", {"action": "click", "element_id": "1"}, mode="plan").action, "block")

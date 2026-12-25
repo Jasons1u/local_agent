@@ -51,8 +51,8 @@ class AgentConfig:
     max_steps_per_turn: int = 25
     handoff_warn_ratio: float = 0.60   # nudge /handoff before context rot sets in
     auto_lint: bool = True             # run ruff (if available) or Python AST check after edits
-    enable_docs_tool: bool = False     # owned local doc fetcher/cache (zero telemetry)
-    enable_browser_tool: bool = False  # owned isolated Playwright wrapper
+    enable_docs_tool: bool = True      # owned local doc fetcher/cache (zero telemetry)
+    enable_browser_tool: bool = True   # owned isolated Playwright wrapper
     enable_screen_tool: bool = False   # placeholder for future screenshot/GUI control backend
     # Optional untracked JSON file mapping pattern_key -> regex string for bash confirmations
     guards_file: str = field(

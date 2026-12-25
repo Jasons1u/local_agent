@@ -848,8 +848,8 @@ def main() -> None:
     parser.add_argument("--edit-mode", choices=["exact", "hashline"], default="exact")
     parser.add_argument("--context-limit", type=int, default=None, help="Override detected server context limit")
     parser.add_argument("--no-stream", action="store_true", help="Disable live token streaming")
-    parser.add_argument("--enable-docs", action="store_true", help="Enable owned local docs fetcher/cache")
-    parser.add_argument("--enable-browser", action="store_true", help="Enable isolated local Playwright browser tool")
+    parser.add_argument("--enable-docs", action=argparse.BooleanOptionalAction, default=True, help="Owned local docs fetcher/cache (use --no-enable-docs to disable)")
+    parser.add_argument("--enable-browser", action=argparse.BooleanOptionalAction, default=True, help="Isolated local Playwright browser tool (use --no-enable-browser to disable)")
     parser.add_argument("--enable-screen", action="store_true", help="Enable future screen tool stub")
     sub = parser.add_subparsers(dest="cmd")
 
