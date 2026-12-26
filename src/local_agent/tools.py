@@ -6,15 +6,116 @@ import json
 import os
 import re
 import shutil
+import signal
 import subprocess
+import tempfile
+import threading
 from typing import Callable, Protocol
 
 from .browser import BrowserBackend, PlaywrightBrowser
 from .config import AgentConfig
-from .context import truncate_middle
+from .context import is_within_dir, safe_png_path, truncate_middle
 from .docs import DocsFetcher, web_search
-from .jobs import JobManager
+from .jobs import JobManager, safe_subprocess_env
 from .state import StateStore
+
+_BASH_STREAM_CAP_BYTES = 512 * 1024
+_BWRAP_AVAILABLE: bool | None = None
+_NET_ERR_RX = re.compile(
+    r"temporary failure in name resolution|name or service not known|network is unreachable|"
+    r"could not resolve host|failed to resolve|eai_again|enetunreach",
+    re.I,
+)
+
+
+def build_bwrap_cmd(workspace: str, mode: str, cmd: str, allow_network: bool = False) -> list[str]:
+    """Build a bubblewrap command wrapping a single bash tool call."""
+    ws = os.path.realpath(workspace)
+    home = os.path.expanduser("~")
+    args = [
+        "bwrap",
+        "--die-with-parent",
+        "--new-session",
+        "--unshare-pid",
+        "--unshare-ipc",
+        "--unshare-uts",
+        "--unshare-cgroup-try",
+    ]
+    if not allow_network:
+        args.append("--unshare-net")
+    args.extend([
+        "--ro-bind", "/usr", "/usr",
+        "--ro-bind", "/etc", "/etc",
+        "--symlink", "usr/lib", "/lib",
+        "--symlink", "usr/lib64", "/lib64",
+        "--symlink", "usr/bin", "/bin",
+        "--symlink", "usr/sbin", "/sbin",
+        "--proc", "/proc",
+        "--dev", "/dev",
+        "--tmpfs", "/tmp",
+        "--tmpfs", home,
+    ])
+    local_lib = os.path.join(home, ".local", "lib")
+    if os.path.isdir(local_lib):
+        args.extend(["--ro-bind", local_lib, local_lib])
+    if allow_network and os.path.isdir("/run/systemd/resolve"):
+        args.extend(["--ro-bind", "/run/systemd/resolve", "/run/systemd/resolve"])
+    bind_flag = "--ro-bind" if mode == "plan" else "--bind"
+    args.extend([bind_flag, ws, ws, "--chdir", ws, "--", "/bin/sh", "-c", cmd])
+    return args
+
+
+def bwrap_available() -> bool:
+    """Probe once whether bubblewrap can create isolated namespaces on this host."""
+    global _BWRAP_AVAILABLE
+    if _BWRAP_AVAILABLE is not None:
+        return _BWRAP_AVAILABLE
+    if not shutil.which("bwrap"):
+        _BWRAP_AVAILABLE = False
+        return False
+    probe = build_bwrap_cmd("/tmp", "plan", "true", allow_network=False)
+    try:
+        res = subprocess.run(probe, capture_output=True, timeout=5)
+        _BWRAP_AVAILABLE = res.returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        _BWRAP_AVAILABLE = False
+    return _BWRAP_AVAILABLE
+
+
+def _read_stream_bounded(stream, sink: list[bytes], cap: int = _BASH_STREAM_CAP_BYTES) -> None:
+    """Drain stream completely (avoiding child pipe deadlocks) while keeping only head + tail."""
+    head = bytearray()
+    tail = bytearray()
+    half = max(1, cap // 2)
+    omitted = 0
+    try:
+        while True:
+            chunk = stream.read(16384)
+            if not chunk:
+                break
+            if len(head) < half:
+                need = half - len(head)
+                head.extend(chunk[:need])
+                rest = chunk[need:]
+            else:
+                rest = chunk
+            if rest:
+                omitted += max(0, len(tail) + len(rest) - half)
+                tail.extend(rest)
+                if len(tail) > half:
+                    del tail[:-half]
+    except OSError:
+        pass
+    finally:
+        try:
+            stream.close()
+        except OSError:
+            pass
+    if omitted > 0:
+        marker = f"\n\n... [stream truncated {omitted} bytes] ...\n\n".encode("utf-8")
+        sink.append(bytes(head) + marker + bytes(tail))
+    else:
+        sink.append(bytes(head) + bytes(tail))
 
 
 def line_hash(line: str) -> str:
@@ -35,13 +136,21 @@ def format_paged_lines(lines: list[str], start_line: int, hashline: bool = False
 
 
 def _atomic_write(abs_path: str, content: str) -> None:
-    os.makedirs(os.path.dirname(abs_path) or ".", exist_ok=True)
-    tmp = abs_path + ".local_agent.tmp"
-    with open(tmp, "w", encoding="utf-8") as f:
-        f.write(content)
-        f.flush()
-        os.fsync(f.fileno())
-    os.replace(tmp, abs_path)
+    parent = os.path.dirname(abs_path) or "."
+    os.makedirs(parent, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=parent, prefix=".la_tmp_")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(content)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, abs_path)
+    except Exception:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
 
 
 def check_file_diagnostics(abs_path: str, content: str | None = None) -> tuple[bool, str]:
@@ -83,7 +192,7 @@ def make_unified_diff(path_label: str, old: str, new: str, max_chars: int = 1800
 
 # ---------- Future Screen / Computer-Use Plugin Interface ----------
 class ScreenProvider(Protocol):
-    """Implement this later (e.g., mss/scrot + xdotool + VLM mmproj) to enable GUI control."""
+    """Interface for screenshot / GUI control backends."""
     def execute(self, action: str, params: dict) -> str: ...
 
 
@@ -91,8 +200,64 @@ class UnconfiguredScreenProvider:
     def execute(self, action: str, params: dict) -> str:
         return (
             f"Screen tool is a placeholder (action='{action}' not executed). "
-            "Wire a ScreenProvider (e.g., scrot/mss + xdotool + vision model) in AgentConfig/ToolRuntime when ready."
+            "Wire a ScreenProvider (e.g., scrot/grim + xdotool + vision model) in AgentConfig/ToolRuntime when ready."
         )
+
+
+class LocalScreenProvider:
+    """Minimal Linux GUI backend using installed scrot/grim + xdotool (fails loudly if missing)."""
+
+    def __init__(self, screenshot_dir: str | None = None):
+        self.screenshot_dir = screenshot_dir or os.path.expanduser("~/.local/share/local_agent/screenshots")
+
+    def execute(self, action: str, params: dict) -> str:
+        act = str(action or "").strip()
+        if act == "screenshot":
+            tool = shutil.which("scrot") or shutil.which("grim")
+            if not tool:
+                return "Error: screenshot requires 'scrot' (X11) or 'grim' (Wayland) installed."
+            os.makedirs(self.screenshot_dir, exist_ok=True)
+            dest = safe_png_path(self.screenshot_dir, params.get("name") or "screen.png", default="screen.png")
+            if dest is None:
+                return "Error: invalid screenshot name."
+            try:
+                res = subprocess.run([tool, dest], capture_output=True, text=True, timeout=10)
+            except (OSError, subprocess.SubprocessError) as e:
+                return f"Error taking screenshot: {e}"
+            if res.returncode != 0:
+                return f"Error taking screenshot ({res.returncode}): {(res.stderr or res.stdout).strip()}"
+            return f"Saved screenshot to {dest}"
+
+        if act in ("click", "type", "key", "drag"):
+            xdotool = shutil.which("xdotool")
+            if not xdotool:
+                return f"Error: screen '{act}' requires 'xdotool' installed."
+            if act in ("click", "drag"):
+                try:
+                    x, y = int(params["x"]), int(params["y"])
+                except (KeyError, ValueError, TypeError):
+                    return f"Error: {act} requires integer x and y."
+                if act == "click":
+                    cmd = [xdotool, "mousemove", "--sync", str(x), str(y), "click", "1"]
+                else:
+                    cmd = [xdotool, "mousedown", "1", "mousemove", "--sync", str(x), str(y), "mouseup", "1"]
+            elif act == "type":
+                text = str(params.get("text") or "")
+                cmd = [xdotool, "type", "--clearmodifiers", "--", text]
+            else:
+                key = str(params.get("text") or "").strip()
+                if not key:
+                    return "Error: key requires text (e.g. 'Return')."
+                cmd = [xdotool, "key", "--", key]
+            try:
+                res = subprocess.run(cmd, capture_output=True, text=True, timeout=10)
+            except (OSError, subprocess.SubprocessError) as e:
+                return f"Error executing screen '{act}': {e}"
+            if res.returncode != 0:
+                return f"Error executing screen '{act}' ({res.returncode}): {(res.stderr or res.stdout).strip()}"
+            return f"Executed screen '{act}'."
+
+        return f"Error: unknown screen action '{act}'."
 
 
 def build_tool_schemas(config: AgentConfig) -> list[dict]:
@@ -283,7 +448,7 @@ def build_tool_schemas(config: AgentConfig) -> list[dict]:
                 "name": "browser",
                 "description": (
                     "Control an isolated local browser (open, read, click, type, screenshot). "
-                    "Returns numbered interactive elements for click/type."
+                    "Returns numbered interactive elements for click/type — click real links instead of guessing deep URLs."
                 ),
                 "parameters": {
                     "type": "object",
@@ -336,15 +501,18 @@ class ToolRuntime:
         self.config = config
         self.state = state
         self.ask_fn = ask_fn or (lambda q: input(f"\n[Agent asks] {q}\n> "))
-        self.screen_provider: ScreenProvider = screen_provider or UnconfiguredScreenProvider()
+        self.screen_provider: ScreenProvider = screen_provider or (
+            LocalScreenProvider() if config.enable_screen_tool else UnconfiguredScreenProvider()
+        )
         self.explore_fn = explore_fn
         self.jobs = jobs or JobManager(os.path.join(self.state.root, "jobs"), self.config.workspace)
         self.docs = docs or DocsFetcher(os.path.join(self.state.root, "docs_cache"))
-        self.browser: BrowserBackend = browser or PlaywrightBrowser()
+        self.browser: BrowserBackend = browser or PlaywrightBrowser(workspace=self.config.workspace)
         self._last_edit_fingerprint: str | None = None
         self._noop_edit_streak: int = 0
         self._file_hashes: dict[str, str] = {}  # abs_path -> sha256 last seen/written by agent
         self.last_diff: str = ""
+        self.last_bash_net_blocked: bool = False
 
     @staticmethod
     def _sha256_bytes(data: bytes) -> str:
@@ -365,24 +533,35 @@ class ToolRuntime:
             )
         return None
 
-    def _resolve(self, path: str) -> str:
+    def _resolve(self, path: str, allow_outside: bool = False) -> str:
         expanded = os.path.expanduser(path)
-        return expanded if os.path.isabs(expanded) else os.path.abspath(os.path.join(self.config.workspace, expanded))
+        candidate = expanded if os.path.isabs(expanded) else os.path.join(self.config.workspace, expanded)
+        resolved = os.path.realpath(candidate)
+        if not allow_outside and not is_within_dir(self.config.workspace, resolved):
+            raise PermissionError(f"Path escapes workspace: {path}")
+        return resolved
 
-    def execute(self, name: str, args: dict) -> str:
+    def execute(self, name: str, args: dict, allow_outside: bool = False, allow_network: bool = False) -> str:
         self.last_diff = ""
+        self.last_bash_net_blocked = False
+        try:
+            return self._execute_inner(name, args, allow_outside=allow_outside, allow_network=allow_network)
+        except PermissionError as e:
+            return f"Error: {e}"
+
+    def _execute_inner(self, name: str, args: dict, allow_outside: bool = False, allow_network: bool = False) -> str:
         if name == "bash":
-            return self._bash(args)
+            return self._bash(args, allow_network=allow_network)
         if name == "job_status":
             return self._job_status(args)
         if name == "read_file":
-            return self._read_file(args)
+            return self._read_file(args, allow_outside=allow_outside)
         if name == "search_files":
-            return self._search_files(args)
+            return self._search_files(args, allow_outside=allow_outside)
         if name == "edit_file":
-            return self._edit_file(args)
+            return self._edit_file(args, allow_outside=allow_outside)
         if name == "write_file":
-            return self._write_file(args)
+            return self._write_file(args, allow_outside=allow_outside)
         if name == "ask_user":
             return self._ask_user(args)
         if name == "explore":
@@ -400,7 +579,7 @@ class ToolRuntime:
             q = str(args.get("query") or "")
             if src.startswith(("http://", "https://")):
                 return self.docs.fetch_url(src, query=q)
-            return self.docs.read_local_doc(self._resolve(src), query=q)
+            return self.docs.read_local_doc(self._resolve(src, allow_outside=allow_outside), query=q)
         if name == "browser":
             if not self.config.enable_browser_tool:
                 return "Error: browser tool is disabled (pass --enable-browser)."
@@ -411,30 +590,64 @@ class ToolRuntime:
             return self.screen_provider.execute(str(args.get("action", "")), args)
         return f"Error: unknown tool '{name}'."
 
-    def _bash(self, args: dict) -> str:
+    def _bash(self, args: dict, allow_network: bool = False) -> str:
         cmd = str(args.get("command") or "").strip()
         if not cmd:
             return "Error: empty command."
+        use_bwrap = bwrap_available()
+        popen_cmd = build_bwrap_cmd(self.config.workspace, self.config.mode, cmd, allow_network=allow_network) if use_bwrap else None
         if args.get("background"):
-            job = self.jobs.start(cmd)
+            job = self.jobs.start(cmd, popen_args=popen_cmd)
             return f"Started background job {job.job_id} (pid {job.pid}). Log: {job.log_path}"
-        try:
-            res = subprocess.run(
+        if popen_cmd is not None:
+            proc = subprocess.Popen(
+                popen_cmd,
+                shell=False,
+                cwd=self.config.workspace,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                env=safe_subprocess_env(),
+                start_new_session=True,
+            )
+        else:
+            proc = subprocess.Popen(
                 cmd,
                 shell=True,
                 cwd=self.config.workspace,
-                capture_output=True,
-                text=True,
-                timeout=self.config.bash_timeout_s,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                env=safe_subprocess_env(),
+                start_new_session=True,
             )
+        out_sink: list[bytes] = []
+        err_sink: list[bytes] = []
+        t_out = threading.Thread(target=_read_stream_bounded, args=(proc.stdout, out_sink), daemon=True)
+        t_err = threading.Thread(target=_read_stream_bounded, args=(proc.stderr, err_sink), daemon=True)
+        t_out.start()
+        t_err.start()
+        try:
+            proc.wait(timeout=self.config.bash_timeout_s)
         except subprocess.TimeoutExpired:
+            try:
+                os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
+            except OSError:
+                proc.kill()
+            proc.wait()
+            t_out.join(timeout=1.0)
+            t_err.join(timeout=1.0)
             return f"Error: command timed out after {self.config.bash_timeout_s}s."
-        out = (res.stdout or "") + (("\n[stderr]\n" + res.stderr) if res.stderr else "")
+        t_out.join(timeout=2.0)
+        t_err.join(timeout=2.0)
+        stdout = (out_sink[0] if out_sink else b"").decode("utf-8", errors="replace")
+        stderr = (err_sink[0] if err_sink else b"").decode("utf-8", errors="replace")
+        out = (stdout or "") + (("\n[stderr]\n" + stderr) if stderr else "")
         out = out.strip()
+        if use_bwrap and not allow_network and proc.returncode != 0 and _NET_ERR_RX.search(out):
+            self.last_bash_net_blocked = True
         if not out:
             # SWE-agent ACI lesson: never return total silence
-            return f"Command completed (exit {res.returncode}) with no output."
-        prefix = f"Exit code {res.returncode}\n" if res.returncode != 0 else ""
+            return f"Command completed (exit {proc.returncode}) with no output."
+        prefix = f"Exit code {proc.returncode}\n" if proc.returncode != 0 else ""
         return prefix + truncate_middle(out, self.config.max_output_chars)
 
     def _job_status(self, args: dict) -> str:
@@ -451,22 +664,28 @@ class ToolRuntime:
             return self.jobs.kill(jid)
         return self.jobs.tail(jid)
 
-    def _read_file(self, args: dict) -> str:
+    def _read_file(self, args: dict, allow_outside: bool = False) -> str:
         raw_path = str(args.get("path") or "").strip()
         if not raw_path:
             return "Error: missing path."
-        fp = self._resolve(raw_path)
+        fp = self._resolve(raw_path, allow_outside=allow_outside)
         if not os.path.isfile(fp):
             return f"Error: file not found: {raw_path}"
         offset = max(1, int(args.get("offset") or 1))
         limit = max(1, min(400, int(args.get("limit") or self.config.read_page_lines)))
         try:
+            with open(fp, "rb") as fb:
+                sample = fb.read(4096)
+            if b"\x00" in sample:
+                return f"Error: binary file (not displayed): {raw_path} ({os.path.getsize(fp)} bytes)"
             with open(fp, encoding="utf-8", errors="replace") as f:
                 full_text = f.read()
             all_lines = full_text.splitlines(keepends=True)
         except OSError as e:
             return f"Error reading file: {e}"
         self._record_file_hash(fp, full_text)
+        self._last_edit_fingerprint = None
+        self._noop_edit_streak = 0
         total = len(all_lines)
         start_i = offset - 1
         end_i = min(total, start_i + limit)
@@ -477,15 +696,18 @@ class ToolRuntime:
         footer = f"\n... ({total - end_i} more lines; use offset={end_i + 1})" if end_i < total else ""
         return f"{header}\n{chunk}{footer}"
 
-    def _search_files(self, args: dict) -> str:
+    def _search_files(self, args: dict, allow_outside: bool = False) -> str:
         pattern = str(args.get("pattern") or "")
         if not pattern:
             return "Error: missing pattern."
-        target = self._resolve(str(args.get("path") or "."))
+        target = self._resolve(str(args.get("path") or "."), allow_outside=allow_outside)
         if shutil.which("rg"):
-            cmd = ["rg", "-n", "--no-heading", "--max-count", "5", "--max-columns", "160", "-m", "5", pattern, target]
+            cmd = ["rg", "-n", "--no-heading", "--max-count", "5", "--max-columns", "160", "-m", "5", "--", pattern, target]
             try:
                 res = subprocess.run(cmd, capture_output=True, text=True, timeout=15)
+                if res.returncode not in (0, 1):
+                    detail = (res.stderr or res.stdout or f"exit {res.returncode}").strip()
+                    return f"Search error: {detail}"
                 if res.returncode == 1 or not res.stdout.strip():
                     return f"No matches for {pattern!r}."
                 lines = res.stdout.strip().splitlines()[: self.config.search_max_matches]
@@ -538,11 +760,11 @@ class ToolRuntime:
             return None
         return int(m.group(1)), m.group(2).upper()
 
-    def _edit_file(self, args: dict) -> str:
+    def _edit_file(self, args: dict, allow_outside: bool = False) -> str:
         raw_path = str(args.get("path") or "").strip()
         if not raw_path:
             return "Error: missing path."
-        fp = self._resolve(raw_path)
+        fp = self._resolve(raw_path, allow_outside=allow_outside)
         if not os.path.isfile(fp):
             return f"Error: file not found: {raw_path}"
         fp_key = hashlib.sha1(json.dumps({"p": fp, "a": args}, sort_keys=True).encode()).hexdigest()
@@ -604,17 +826,22 @@ class ToolRuntime:
             _, diag = check_file_diagnostics(fp, None)
         return f"Edited {raw_path}.\n{self.last_diff}" + (f"\n\n{diag}" if diag else "")
 
-    def _write_file(self, args: dict) -> str:
+    def _write_file(self, args: dict, allow_outside: bool = False) -> str:
         raw_path = str(args.get("path") or "").strip()
         content = str(args.get("content", ""))
         if not raw_path:
             return "Error: missing path."
-        fp = self._resolve(raw_path)
+        fp = self._resolve(raw_path, allow_outside=allow_outside)
         if self.config.auto_lint and fp.endswith(".py"):
             ok, msg = check_file_diagnostics(fp, content)
             if not ok:
                 return f"Rejected write (file NOT modified) — {msg}"
         if os.path.isfile(fp):
+            if fp not in self._file_hashes:
+                return (
+                    f"Rejected: '{raw_path}' already exists and has not been read in this session. "
+                    "Call read_file first before overwriting it."
+                )
             with open(fp, encoding="utf-8", errors="replace") as f:
                 old_content = f.read()
             ext_err = self._check_external_change(fp, old_content)

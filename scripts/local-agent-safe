@@ -1,0 +1,82 @@
+#!/usr/bin/env bash
+# Generic Bubblewrap (bwrap) sandbox launcher for local-agent.
+# Exposes only the target workspace and isolated browser/config dirs while hiding the rest of $HOME.
+set -euo pipefail
+
+if ! command -v bwrap >/dev/null 2>&1; then
+  echo "bubblewrap (bwrap) is not installed. Install it via your package manager (e.g. apt install bubblewrap)." >&2
+  exit 1
+fi
+
+SCRIPT_DIR="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd)"
+REPO_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
+
+WS="$PWD"
+PASS_ARGS=()
+args=("$@")
+for ((i=0; i<${#args[@]}; i++)); do
+  case "${args[i]}" in
+    --workspace)
+      if [ $((i+1)) -lt ${#args[@]} ]; then
+        WS="${args[i+1]}"
+        i=$((i + 1))
+      fi
+      ;;
+    --workspace=*)
+      WS="${args[i]#--workspace=}"
+      ;;
+    *)
+      PASS_ARGS+=("${args[i]}")
+      ;;
+  esac
+done
+WS="$(realpath -m "$WS")"
+
+if [ "$WS" = "$HOME" ] || [ "$WS" = "/" ] || [ "$WS" = "/home" ] || [ "$WS" = "/etc" ] || \
+   [ "$WS" = "/usr" ] || [ "$WS" = "/var" ] || [ "$WS" = "/root" ] || [ "$WS" = "/boot" ] || \
+   [[ "$WS" == "$HOME/.ssh"* ]] || [[ "$WS" == "$HOME/.config"* ]] || [[ "$WS" == "$HOME/.gnupg"* ]]; then
+  echo "Refusing to sandbox with sensitive workspace=$WS (cd into a specific project folder or pass --workspace DIR)." >&2
+  exit 1
+fi
+
+WS_HASH="$(printf '%s' "$WS" | sha256sum | cut -c1-16)"
+SHARE_DIR="$HOME/.local/share/local_agent/ws_$WS_HASH"
+mkdir -p "$SHARE_DIR" "$HOME/.config/local_agent"
+
+# Note: --unshare-net is omitted by default so local-agent can reach a local TCP LLM server (e.g. 127.0.0.1:8080).
+# For offline/airgapped runs against a Unix socket or no server, add --unshare-net.
+BWRAP_ARGS=(
+  --die-with-parent
+  --new-session
+  --unshare-pid
+  --unshare-ipc
+  --unshare-uts
+  --unshare-cgroup-try
+  --ro-bind /usr /usr
+  --ro-bind /etc /etc
+  --symlink usr/lib /lib
+  --symlink usr/lib64 /lib64
+  --symlink usr/bin /bin
+  --symlink usr/sbin /sbin
+  --proc /proc
+  --dev /dev
+  --tmpfs /tmp
+  --tmpfs "$HOME"
+  --ro-bind "$HOME/.config/local_agent" "$HOME/.config/local_agent"
+  --bind "$SHARE_DIR" "$HOME/.local/share/local_agent"
+  --bind "$WS" "$WS"
+  --ro-bind "$REPO_DIR" "$REPO_DIR"
+  --chdir "$WS"
+)
+
+# Optional read-only binds for host DNS, user python site-packages, and Playwright browsers
+[ -d /run/systemd/resolve ] && BWRAP_ARGS+=(--ro-bind /run/systemd/resolve /run/systemd/resolve)
+[ -d "$HOME/.local/lib" ] && BWRAP_ARGS+=(--ro-bind "$HOME/.local/lib" "$HOME/.local/lib")
+[ -f "$HOME/.local/bin/local-agent" ] && BWRAP_ARGS+=(--ro-bind "$HOME/.local/bin/local-agent" "$HOME/.local/bin/local-agent")
+[ -d "$HOME/.cache/ms-playwright" ] && BWRAP_ARGS+=(--ro-bind "$HOME/.cache/ms-playwright" "$HOME/.cache/ms-playwright")
+
+exec bwrap "${BWRAP_ARGS[@]}" env \
+  HOME="$HOME" \
+  PATH="$HOME/.local/bin:/usr/local/bin:/usr/bin:/bin" \
+  PYTHONPATH="$REPO_DIR/src" \
+  python3 -m local_agent.cli --workspace "$WS" "${PASS_ARGS[@]}"

@@ -12,6 +12,25 @@ from .config import AgentConfig, resolve_reasoning_effort
 _SLOT_LOCK = threading.Lock()
 
 
+def _extract_http_error(resp) -> str:
+    try:
+        data = resp.json()
+        err = data.get("error") if isinstance(data, dict) else None
+        if isinstance(err, dict) and err.get("message"):
+            return str(err["message"])
+        if isinstance(err, str):
+            return err
+    except Exception:
+        pass
+    try:
+        txt = (resp.text or "").strip()
+        if txt:
+            return txt[:300]
+    except Exception:
+        pass
+    return f"HTTP {resp.status_code}"
+
+
 class LocalLLMClient:
     def __init__(self, config: AgentConfig):
         self.config = config
@@ -78,8 +97,11 @@ class LocalLLMClient:
         tools: list[dict] | None = None,
         temperature: float | None = None,
         max_tokens: int | None = None,
+        extra_body: dict | None = None,
     ) -> dict:
         payload = self._build_payload(messages, tools, temperature, max_tokens, stream=False)
+        if extra_body:
+            payload.update(extra_body)
         body = json.dumps(payload).encode("utf-8")
         headers = {
             "Content-Type": "application/json",
@@ -111,11 +133,12 @@ class LocalLLMClient:
         tool_acc: dict[int, dict] = {}
         timings: dict | None = None
         usage: dict | None = None
+        finish_reason: str | None = None
         first_token_s: float | None = None
         token_chunks = 0
 
         def handle_line(raw_line: str) -> None:
-            nonlocal timings, usage, first_token_s, token_chunks
+            nonlocal timings, usage, finish_reason, first_token_s, token_chunks
             line = raw_line.strip()
             if not line.startswith("data:"):
                 return
@@ -133,6 +156,8 @@ class LocalLLMClient:
             choices = chunk.get("choices") or []
             if not choices:
                 return
+            if choices[0].get("finish_reason"):
+                finish_reason = choices[0]["finish_reason"]
             delta = choices[0].get("delta") or {}
 
             r_tok = delta.get("reasoning_content")
@@ -188,7 +213,11 @@ class LocalLLMClient:
             stats["gen_tps"] = round(float(timings["predicted_per_second"]), 2)
         if timings and timings.get("prompt_per_second"):
             stats["prompt_tps"] = round(float(timings["prompt_per_second"]), 2)
-        out: dict = {"choices": [{"message": msg}], "local_stats": stats}
+        choice_out: dict = {"message": msg}
+        if finish_reason:
+            choice_out["finish_reason"] = finish_reason
+            stats["finish_reason"] = finish_reason
+        out: dict = {"choices": [choice_out], "local_stats": stats}
         if usage:
             out["usage"] = usage
         return out
@@ -198,7 +227,8 @@ class LocalLLMClient:
             import httpx
             with httpx.Client(timeout=self.config.request_timeout_s) as client:
                 r = client.post(self._url, content=body, headers=headers)
-                r.raise_for_status()
+                if r.status_code >= 400:
+                    raise RuntimeError(f"LLM HTTP {r.status_code}: {_extract_http_error(r)}")
                 return r.json()
         except ImportError:
             req = urllib.request.Request(self._url, data=body, headers=headers, method="POST")
@@ -216,7 +246,9 @@ class LocalLLMClient:
             import httpx
             with httpx.Client(timeout=self.config.request_timeout_s) as client:
                 with client.stream("POST", self._url, content=body, headers=headers) as resp:
-                    resp.raise_for_status()
+                    if resp.status_code >= 400:
+                        resp.read()
+                        raise RuntimeError(f"LLM HTTP {resp.status_code}: {_extract_http_error(resp)}")
                     for line in resp.iter_lines():
                         if line:
                             handle_line(line)

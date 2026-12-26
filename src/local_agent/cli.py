@@ -9,18 +9,32 @@ import select
 import shutil
 import subprocess
 import sys
-import threading
 import time
 
 from .agent import LocalAgent
 from .config import AgentConfig, EFFORT_BUDGETS, resolve_reasoning_effort
-from .context import truncate_middle
+from .context import is_within_dir, truncate_middle
 from .eval_runner import run_eval
+from .tools import bwrap_available
+from .tui import (
+    _Style,
+    _bot_face,
+    _colorize_diff,
+    _ctx_bar,
+    _fmt_ctx,
+    _laser_rule,
+    _make_emitter,
+    _print_startup_card,
+    _render_box,
+    _rl_wrap,
+    _rule,
+    _strip_terminal_escapes,
+    _style_inline_md,
+    _use_color,
+)
 
 AT_FILE_RX = re.compile(r"@([A-Za-z0-9_./-]+)")
 CODE_BLOCK_RX = re.compile(r"```(?:[^\n]*)\n(.*?)```", re.S)
-BOLD_RX = re.compile(r"\*\*([^*\n]+)\*\*")
-INLINE_CODE_RX = re.compile(r"`([^`\n]+)`")
 COMMAND_SPECS: list[tuple[str, str]] = [
     ("/plan", "Switch to read-only PLAN mode"),
     ("/build", "Switch to full BUILD mode"),
@@ -32,6 +46,7 @@ COMMAND_SPECS: list[tuple[str, str]] = [
     ("/rewind", "Fork session back before turn n"),
     ("/jobs", "List, inspect, or kill background jobs"),
     ("/copy", "Copy last reply (or '/copy code') to clipboard"),
+    ("/anim", "Toggle blaster animation: on | off (off keeps copy smooth)"),
     ("/history", "Show user prompts in this session"),
     ("/state", "Print task_state.json"),
     ("/status", "Show session, mode, effort, context & guard counts"),
@@ -50,315 +65,9 @@ _SUBARG_SPECS: dict[str, list[tuple[str, str]]] = {
         ("auto", "omit field (server default)"),
     ],
     "/copy": [("code", "Copy last fenced code block")],
+    "/anim": [("on", "Animate blaster bolt"), ("off", "Static blaster (best for copy/paste)")],
     "/jobs": [("kill", "Terminate a background job by id")],
 }
-
-
-def _use_color() -> bool:
-    return sys.stdout.isatty() and not os.environ.get("NO_COLOR")
-
-
-class _Style:
-    """Solarized Dark truecolor palette (falls back to plain text when NO_COLOR / non-TTY)."""
-
-    def __init__(self, enabled: bool):
-        self.on = enabled
-
-    def wrap(self, code: str, text: str) -> str:
-        return f"\033[{code}m{text}\033[0m" if self.on else text
-
-    def dim(self, text: str) -> str: return self.wrap("38;2;88;110;117", text)          # base01
-    def dim_italic(self, text: str) -> str: return self.wrap("3;38;2;101;123;131", text)  # base00 italic
-    def bold(self, text: str) -> str: return self.wrap("1;38;2;147;161;161", text)      # base1 bold
-    def cyan(self, text: str) -> str: return self.wrap("38;2;42;161;152", text)         # cyan
-    def bold_cyan(self, text: str) -> str: return self.wrap("1;38;2;42;161;152", text)  # cyan bold
-    def green(self, text: str) -> str: return self.wrap("38;2;133;153;0", text)         # green
-    def bold_green(self, text: str) -> str: return self.wrap("1;38;2;133;153;0", text)  # green bold
-    def red(self, text: str) -> str: return self.wrap("38;2;220;50;47", text)           # red
-    def yellow(self, text: str) -> str: return self.wrap("38;2;181;137;0", text)        # yellow
-    def bold_yellow(self, text: str) -> str: return self.wrap("1;38;2;181;137;0", text) # yellow bold
-    def bright_blue(self, text: str) -> str: return self.wrap("38;2;38;139;210", text)  # blue
-    def bold_blue(self, text: str) -> str: return self.wrap("1;38;2;38;139;210", text)  # blue bold
-    def violet(self, text: str) -> str: return self.wrap("38;2;108;113;196", text)      # violet
-
-
-def _term_width(cap: int = 80) -> int:
-    cols = shutil.get_terminal_size((80, 24)).columns
-    return max(36, min(cap, cols - 2))
-
-
-def _rule(st: _Style, char: str = "─") -> str:
-    return st.dim(char * _term_width())
-
-
-def _laser_rule(st: _Style, t: float, period_s: float = 2.2) -> str:
-    """Three-line Star Wars blaster on the left firing a red bolt across the divider."""
-    w = _term_width()
-    if not st.on:
-        return "─" * w
-    phase = (t % period_s) / period_s
-
-    s_dark = "\033[38;2;88;110;117m"
-    s_mid = "\033[38;2;101;123;131m"
-    s_hi = "\033[38;2;147;161;161m"
-    rst = "\033[0m"
-
-    if phase < 0.08:
-        flash_top = f"\033[1;38;2;253;246;227m╲{rst}"
-        flash_mid = f"\033[1;38;2;253;246;227m✦{rst}"
-        flash_bot = f"\033[1;38;2;253;246;227m╱{rst}"
-    elif phase < 0.14:
-        flash_top = " "
-        flash_mid = f"\033[1;38;2;203;75;22m•{rst}"
-        flash_bot = " "
-    else:
-        flash_top = " "
-        flash_mid = " "
-        flash_bot = " "
-
-    # E-11 silhouette: scope on risers + front sight / receiver + vented barrel / grip + trigger + mag
-    row1 = f"    {s_mid}▄{s_hi}▀▀▀▀▀▀{s_mid}▄{rst}     {s_hi}▄{rst} {flash_top}"
-    gun_mid = (
-        f" {s_dark}▄{s_mid}██"
-        f"{s_hi}███████{s_mid}███"
-        f"{s_dark}▓▒▓▒{s_hi}▸{rst}"
-    )
-    row3 = f" {s_mid}██{s_dark}▀{rst}  {s_dark}╰─╯{rst}  {s_mid}▀{rst}       {flash_bot}"
-
-    prefix = f"{gun_mid}{flash_mid} "
-    # Visible width of prefix: 1 + 1 + 2 + 7 + 3 + 4 + 1 + 1 + 1 = 21
-    track_w = max(4, w - 21)
-
-    palette = (
-        (255, 225, 220),  # hot tip
-        (255, 110, 100),  # bright core
-        (220, 50, 47),    # Solarized red
-        (170, 42, 42),
-        (125, 48, 52),
-        (98, 70, 74),
-    )
-    tail = len(palette) + 1
-    head = int(phase * (track_w + tail))
-    parts: list[str] = [prefix]
-    for i in range(track_w):
-        dist = head - i
-        if 0 <= dist < len(palette):
-            r, g, b = palette[dist]
-            glyph = "━" if dist <= 2 else "─"
-            parts.append(f"\033[38;2;{r};{g};{b}m{glyph}{rst}")
-        else:
-            parts.append(f"{s_dark}─{rst}")
-    return row1 + "\n" + "".join(parts) + "\n" + row3
-
-
-def _fmt_ctx(tokens: int) -> str:
-    return f"{tokens // 1024}k" if tokens >= 1024 and tokens % 1024 == 0 else (f"{tokens / 1000:.1f}k" if tokens >= 1000 else str(tokens))
-
-
-def _ctx_bar(ratio: float, st: _Style, width: int = 8) -> str:
-    clamped = max(0.0, min(1.0, ratio))
-    filled = int(round(clamped * width))
-    bar = "█" * filled + "░" * (width - filled)
-    pct = f"{ratio * 100:.0f}%"
-    if ratio >= 0.60:
-        return st.red(bar) + " " + st.red(pct)
-    if ratio >= 0.40:
-        return st.yellow(bar) + " " + st.yellow(pct)
-    return st.green(bar) + " " + st.dim(pct)
-
-
-def _style_inline_md(line: str, st: _Style) -> str:
-    if not st.on:
-        return line
-    if line.lstrip().startswith("#"):
-        return st.bold(line.lstrip("# ").strip()) if line.startswith("#") else line
-    line = INLINE_CODE_RX.sub(lambda m: st.cyan(m.group(1)), line)
-    line = BOLD_RX.sub(lambda m: st.bold(m.group(1)), line)
-    return line
-
-
-def _colorize_diff(diff_text: str, st: _Style) -> str:
-    if not st.on:
-        return diff_text
-    out = []
-    for line in diff_text.splitlines():
-        if line.startswith(("+++", "---", "@@")):
-            out.append(st.dim("  │ ") + st.cyan(line))
-        elif line.startswith("+"):
-            out.append(st.dim("  │ ") + st.green(line))
-        elif line.startswith("-"):
-            out.append(st.dim("  │ ") + st.red(line))
-        else:
-            out.append(st.dim("  │ ") + st.dim(line))
-    return st.dim("  ╭─ diff\n") + "\n".join(out) + "\n" + st.dim("  ╰─")
-
-
-def _bot_sprite(st: _Style) -> list[str]:
-    """Render a zoomed-in 20x10 truecolor half-block astromech dome (5 lines tall, matches card)."""
-    palette = {
-        ".": None,
-        "s": (192, 200, 212),  # bright silver dome
-        "d": (118, 128, 144),  # shaded dome rim
-        "w": (244, 248, 252),  # crisp white collar / lens glint
-        "g": (176, 186, 198),  # grey vent
-        "b": (40, 104, 212),   # bold cobalt blue panels
-        "k": (20, 26, 36),     # dark camera eye
-        "r": (232, 62, 54),    # bright red sensor LED
-    }
-    grid = [
-        "......ssssssss......",
-        "....ssbbssssbbss....",
-        "...ssbbsskkssbbss...",
-        "..sssbsskkkkssbsss..",
-        "..ssbbsskwwkssbbss..",
-        ".ssbbbsskkkkssbbbss.",
-        ".ddssssssbbssrssddd.",
-        ".ddbbddbbssbbddbbdd.",
-        ".dddddddddddddddddd.",
-        ".wwwbbwwwggwwwbbwww.",
-    ]
-    rows: list[str] = []
-    for y in range(0, len(grid), 2):
-        top_r, bot_r = grid[y], grid[y + 1]
-        if not st.on:
-            rows.append("".join("█" if (t != "." or b != ".") else " " for t, b in zip(top_r, bot_r)))
-            continue
-        line = []
-        for tc, bc in zip(top_r, bot_r):
-            fg = palette[tc]
-            bg = palette[bc]
-            if fg is None and bg is None:
-                line.append(" ")
-            elif fg is not None and bg is None:
-                line.append(f"\033[38;2;{fg[0]};{fg[1]};{fg[2]}m▀\033[0m")
-            elif fg is None and bg is not None:
-                line.append(f"\033[38;2;{bg[0]};{bg[1]};{bg[2]}m▄\033[0m")
-            elif fg == bg:
-                line.append(f"\033[38;2;{fg[0]};{fg[1]};{fg[2]}m█\033[0m")
-            else:
-                line.append(
-                    f"\033[38;2;{fg[0]};{fg[1]};{fg[2]}m"
-                    f"\033[48;2;{bg[0]};{bg[1]};{bg[2]}m▀\033[0m"
-                )
-        rows.append("".join(line))
-    return rows
-
-
-def _rl_wrap(ansi_str: str) -> str:
-    """Wrap ANSI escapes with readline invisible markers so cursor/history editing stays aligned."""
-    return re.sub(r"(\033\[[0-9;]*m)", "\001\\1\002", ansi_str)
-
-
-def _bot_face(mode: str, ratio: float, st: _Style) -> str:
-    if ratio >= 0.60:
-        return st.red("[⊙_⊙]")
-    if mode == "plan":
-        return st.bold_yellow("[•_•]")
-    return st.bold_blue("[•‿•]")
-
-
-_ANSI_RX = re.compile(r"\033\[[0-9;]*m")
-
-
-def _ansi_prefix(text: str, cols: int) -> str:
-    """Return the first `cols` visible characters of an ANSI-styled string without breaking escapes."""
-    out: list[str] = []
-    seen = 0
-    pos = 0
-    for m in _ANSI_RX.finditer(text):
-        seg = text[pos:m.start()]
-        if seen + len(seg) >= cols:
-            out.append(seg[: max(0, cols - seen)])
-            out.append("\033[0m")
-            return "".join(out)
-        out.append(seg)
-        out.append(m.group(0))
-        seen += len(seg)
-        pos = m.end()
-    rem = text[pos:]
-    out.append(rem[: max(0, cols - seen)])
-    out.append("\033[0m")
-    return "".join(out)
-
-
-def _laser_print(lines: list[str], st: _Style) -> None:
-    """Quick Solarized Dark horizontal laser-scan reveal (~0.4s) across the banner & card."""
-    max_w = max((len(_ANSI_RX.sub("", ln)) for ln in lines), default=0)
-    if not st.on or max_w == 0:
-        for ln in lines:
-            print(ln)
-        return
-    beam_tail = "\033[38;2;38;139;210m▓\033[0m"   # Solarized blue glow
-    beam_core = "\033[1;38;2;42;161;152m┃\033[0m" # Solarized cyan core
-    beam_tip = "\033[1;38;2;147;161;161m▏\033[0m"  # Solarized base1 edge
-    step = max(2, max_w // 26)
-    n = len(lines)
-    sys.stdout.write("\033[?25l" + ("\n" * n))
-    sys.stdout.flush()
-    try:
-        for col in range(0, max_w + 2, step):
-            sys.stdout.write(f"\033[{n}A")
-            for idx, ln in enumerate(lines):
-                # Subtle diagonal skew so the laser feels dynamic
-                c = max(0, min(max_w, col - idx))
-                shown = _ansi_prefix(ln, c)
-                beam = (beam_tail + beam_core + beam_tip) if 0 < c < max_w else ""
-                sys.stdout.write(f"\r\033[K{shown}{beam}\n")
-            sys.stdout.flush()
-            time.sleep(0.014)
-        sys.stdout.write(f"\033[{n}A")
-        for ln in lines:
-            sys.stdout.write(f"\r\033[K{ln}\n")
-        sys.stdout.flush()
-    except KeyboardInterrupt:
-        sys.stdout.write(f"\033[{n}A")
-        for ln in lines:
-            sys.stdout.write(f"\r\033[K{ln}\n")
-        sys.stdout.flush()
-    finally:
-        sys.stdout.write("\033[?25h")
-        sys.stdout.flush()
-
-
-def _print_startup_card(agent: LocalAgent, st: _Style, animate: bool = False) -> None:
-    sprite = _bot_sprite(st)
-    w = _term_width(60)
-    inner = w - 2
-    title = " local-agent "
-    top = st.dim("╭──") + st.bold_blue(title) + st.dim("─" * max(1, inner - len(title) - 2) + "╮")
-    bot = st.dim("╰" + "─" * inner + "╯")
-
-    def row(raw_text: str, styled: str | None = None) -> str:
-        pad = max(0, inner - 2 - len(raw_text))
-        body = styled if styled is not None else raw_text
-        return st.dim("│ ") + body + (" " * pad) + st.dim(" │")
-
-    model = agent.config.model
-    if len(model) > inner - 11:
-        model = model[: inner - 14] + "..."
-    ctx_s = _fmt_ctx(agent.config.context_limit)
-    meta = f"{agent.config.mode.upper()} · {agent.config.edit_mode} · ctx {ctx_s} · mem {len(agent.loaded_memory_files)} · guards {len(agent.custom_confirm_patterns)}"
-    card = [
-        top,
-        row(f"model: {model}", st.dim("model: ") + st.bold(model)),
-        row(meta, st.dim(meta)),
-        row("type /help for commands", st.dim("type /help for commands")),
-        bot,
-    ]
-    print()
-    # Center the 5-line card vertically alongside the sprite
-    offset = max(0, (len(sprite) - len(card)) // 2)
-    lines = []
-    for i in range(max(len(sprite), len(card))):
-        pix = sprite[i] if i < len(sprite) else (" " * 20)
-        ci = i - offset
-        c_line = card[ci] if 0 <= ci < len(card) else ""
-        lines.append(f"  {pix}   {c_line}")
-    if animate:
-        _laser_print(lines, st)
-    else:
-        for ln in lines:
-            print(ln)
 
 
 def _copy_to_clipboard(text: str) -> tuple[bool, str]:
@@ -405,10 +114,10 @@ def _drain_typeahead() -> list[str]:
 
 
 def _list_at_files(prefix: str, workspace: str) -> list[str]:
-    """Return sorted '@relative/path' completion candidates matching prefix."""
+    """Return sorted '@relative/path' completion candidates matching prefix within workspace."""
     base_dir, name_pfx = os.path.split(prefix)
-    search_dir = os.path.join(workspace, base_dir) if base_dir else workspace
-    if not os.path.isdir(search_dir):
+    search_dir = os.path.realpath(os.path.join(workspace, base_dir) if base_dir else workspace)
+    if not is_within_dir(workspace, search_dir) or not os.path.isdir(search_dir):
         return []
     out: list[str] = []
     try:
@@ -456,14 +165,15 @@ def _setup_readline(history_path: str, workspace: str) -> None:
         pass
 
 
-def _build_prompt_session(history_path: str, workspace: str):
-    """Build an inline prompt_toolkit session with live Solarized Dark '/' command & '@file' menus."""
+def _build_prompt_session(history_path: str, workspace: str, sessions_fn=None, anim_state: dict | None = None):
+    """Build an inline prompt_toolkit session with live Solarized Dark '/' command, '/resume', & '@file' menus."""
     if not sys.stdin.isatty() or not sys.stdout.isatty():
         return None
     try:
         from prompt_toolkit import PromptSession
         from prompt_toolkit.completion import Completer, Completion
         from prompt_toolkit.history import FileHistory
+        from prompt_toolkit.key_binding import KeyBindings
         from prompt_toolkit.styles import Style as PTStyle
     except ImportError:
         return None
@@ -471,9 +181,15 @@ def _build_prompt_session(history_path: str, workspace: str):
     class _SlashAndFileCompleter(Completer):
         def get_completions(self, document, complete_event):
             text = document.text_before_cursor
-            # Sub-argument fill-in (e.g. "/effort low", "/copy code", "/jobs kill")
+            # Sub-argument fill-in (e.g. "/effort low", "/copy code", "/jobs kill", "/resume <id>")
             if text.startswith("/") and " " in text:
                 cmd, rest = text.split(" ", 1)
+                if cmd == "/resume" and sessions_fn is not None:
+                    q = rest.strip().lower()
+                    for sid, title in sessions_fn()[:15]:
+                        if not q or q in sid.lower() or q in title.lower():
+                            yield Completion(sid, start_position=-len(rest), display_meta=title or "untitled")
+                    return
                 if " " not in rest and cmd in _SUBARG_SPECS:
                     for opt, desc in _SUBARG_SPECS[cmd]:
                         if opt.startswith(rest):
@@ -500,23 +216,56 @@ def _build_prompt_session(history_path: str, workspace: str):
         "scrollbar.background": "bg:#002b36",
         "scrollbar.button": "bg:#586e75",
     })
+    kb = KeyBindings()
+    if anim_state is not None:
+        @kb.add("escape", "a")
+        def _toggle_anim(event) -> None:
+            anim_state["on"] = not anim_state["on"]
+            event.app.invalidate()
+
     return PromptSession(
         history=FileHistory(history_path),
         completer=_SlashAndFileCompleter(),
         complete_while_typing=True,
         reserve_space_for_menu=7,
-        refresh_interval=0.06,
+        refresh_interval=0,
+        key_bindings=kb,
         style=pt_style,
     )
 
 
-def _read_user_input(prompt_label, pt_session=None, rprompt: str = "") -> str:
+def _has_running_loop() -> bool:
+    import asyncio
+    try:
+        asyncio.get_running_loop()
+        return True
+    except RuntimeError:
+        return False
+
+
+def _read_user_input(prompt_label, pt_session=None, rprompt: str = "", anim_state: dict | None = None, anim_interval: float = 0.10) -> str:
     """Single-line input with trailing backslash ('\\') multi-line continuation."""
     if pt_session is not None:
         from prompt_toolkit.formatted_text import ANSI
+        in_thread = _has_running_loop()
         msg = (lambda: ANSI(prompt_label())) if callable(prompt_label) else ANSI(prompt_label)
         rp = ANSI(rprompt) if rprompt else None
-        first = pt_session.prompt(msg, rprompt=rp)
+        kwargs: dict = {"rprompt": rp, "in_thread": in_thread, "refresh_interval": 0}
+        if anim_state is not None:
+            import asyncio
+            app = pt_session.app
+
+            def _start_anim() -> None:
+                async def _anim_loop() -> None:
+                    while True:
+                        await asyncio.sleep(anim_interval)
+                        if anim_state["on"]:
+                            app.invalidate()
+
+                app.create_background_task(_anim_loop())
+
+            kwargs["pre_run"] = _start_anim
+        first = pt_session.prompt(msg, **kwargs)
     else:
         first = input(prompt_label() if callable(prompt_label) else prompt_label)
     if not first.rstrip().endswith("\\"):
@@ -525,7 +274,7 @@ def _read_user_input(prompt_label, pt_session=None, rprompt: str = "") -> str:
     while True:
         if pt_session is not None:
             from prompt_toolkit.formatted_text import ANSI
-            nxt = pt_session.prompt(ANSI("  ... "))
+            nxt = pt_session.prompt(ANSI("  ... "), in_thread=_has_running_loop())
         else:
             nxt = input("  ... ")
         if nxt.rstrip().endswith("\\"):
@@ -549,232 +298,22 @@ def _format_user_history(messages: list[dict]) -> str:
     return "\n".join(lines)
 
 
-class _Spinner:
-    FRAMES = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"
-
-    def __init__(self, st: _Style):
-        self.st = st
-        self._stop = threading.Event()
-        self._thread: threading.Thread | None = None
-
-    def start(self, label: str) -> None:
-        self.stop()
-        if not self.st.on:
-            sys.stdout.write(f"\n  … {label}\n")
-            sys.stdout.flush()
-            return
-        self._stop.clear()
-        t0 = time.perf_counter()
-
-        def run() -> None:
-            i = 0
-            sys.stdout.write("\n")
-            while not self._stop.is_set():
-                elapsed = time.perf_counter() - t0
-                fr = self.FRAMES[i % len(self.FRAMES)]
-                sys.stdout.write(f"\r\033[K  {self.st.cyan(fr)} {self.st.dim(f'{label} {elapsed:.1f}s')}")
-                sys.stdout.flush()
-                i += 1
-                self._stop.wait(0.12)
-
-        self._thread = threading.Thread(target=run, daemon=True)
-        self._thread.start()
-
-    def stop(self) -> None:
-        if self._thread is not None:
-            self._stop.set()
-            self._thread.join(timeout=0.3)
-            self._thread = None
-            if self.st.on:
-                sys.stdout.write("\r\033[K")
-                sys.stdout.flush()
-
-
-def _make_emitter(st: _Style):
-    spinner = _Spinner(st)
-    # Streaming state: mode in (None, "reasoning", "content", "tool")
-    s = {"mode": None, "bol": True, "in_code": False, "line_buf": ""}
-
-    def _write_indented(text: str, prefix: str, dim_italic: bool = False) -> None:
-        out = []
-        for ch in text:
-            if s["bol"]:
-                out.append(prefix)
-                s["bol"] = False
-            out.append(ch)
-            if ch == "\n":
-                s["bol"] = True
-        chunk = "".join(out)
-        sys.stdout.write(st.dim_italic(chunk) if dim_italic else chunk)
-        sys.stdout.flush()
-
-    def _flush_content_line(final_nl: bool, unsent: str = "") -> None:
-        raw = s["line_buf"]
-        s["line_buf"] = ""
-        if not raw and not final_nl:
-            return
-        stripped = raw.strip()
-        prefix = st.bold_green("● ") if s.get("first_line") else ""
-        # Only rewrite in place when the line fits on one terminal row (avoids duplicate wrapped lines)
-        cols = shutil.get_terminal_size((80, 24)).columns
-        pad = 4 if s["in_code"] else (2 if s.get("first_line") else 0)
-        single_row = (len(raw) + pad) < cols
-        if stripped.startswith("```"):
-            if st.on and single_row:
-                sys.stdout.write("\r\033[K")
-            if not s["in_code"]:
-                lang = stripped[3:].strip()
-                tag = f" {lang}" if lang else ""
-                sys.stdout.write(st.dim("  ╭─ code") + st.cyan(tag) + ("\n" if final_nl else ""))
-                s["in_code"] = True
-            else:
-                sys.stdout.write(st.dim("  ╰─") + ("\n" if final_nl else ""))
-                s["in_code"] = False
-        elif s["in_code"]:
-            if st.on and single_row:
-                sys.stdout.write("\r\033[K" + st.dim("  │ ") + st.cyan(raw) + ("\n" if final_nl else ""))
-            else:
-                sys.stdout.write(unsent + ("\n" if final_nl else ""))
-        else:
-            if st.on and single_row:
-                sys.stdout.write("\r\033[K" + prefix + _style_inline_md(raw, st) + ("\n" if final_nl else ""))
-            else:
-                sys.stdout.write(unsent + ("\n" if final_nl else ""))
-            s["first_line"] = False
-        sys.stdout.flush()
-
-    def _end_stream() -> None:
-        spinner.stop()
-        mode = s["mode"]
-        if mode == "reasoning":
-            if not s["bol"]:
-                sys.stdout.write("\n")
-            sys.stdout.write(st.dim("  ╰─") + "\n")
-            sys.stdout.flush()
-        elif mode == "content":
-            if s["line_buf"]:
-                _flush_content_line(final_nl=True)
-            elif not s["bol"]:
-                sys.stdout.write("\n")
-                sys.stdout.flush()
-            if s["in_code"]:
-                sys.stdout.write(st.dim("  ╰─") + "\n")
-                sys.stdout.flush()
-                s["in_code"] = False
-        elif mode == "tool":
-            if not s["bol"]:
-                sys.stdout.write("\n")
-            sys.stdout.flush()
-        s["mode"] = None
-        s["bol"] = True
-        s["line_buf"] = ""
-
-    try:
-        from rich.console import Console
-        from rich.markdown import Markdown
-        from rich.panel import Panel
-        from rich.syntax import Syntax
-        console = Console()
-    except ImportError:
-        console = None
-
-    def emit(kind: str, text: str) -> None:
-        if kind == "wait":
-            spinner.start(text)
-            return
-
-        if kind == "reasoning_delta":
-            spinner.stop()
-            if s["mode"] != "reasoning":
-                if s["mode"] is not None:
-                    _end_stream()
-                sys.stdout.write("\n" + st.dim("  ╭─ thinking") + "\n")
-                s["mode"] = "reasoning"
-                s["bol"] = True
-            _write_indented(text, "  │ ", dim_italic=True)
-            return
-
-        if kind == "content_delta":
-            spinner.stop()
-            if s["mode"] != "content":
-                if s["mode"] is not None:
-                    _end_stream()
-                sys.stdout.write("\n" + st.bold_green("● "))
-                s["mode"] = "content"
-                s["bol"] = False
-                s["first_line"] = True
-            # Echo every token live right away; re-style completed line in place on newline
-            if "\n" in text:
-                parts = text.split("\n")
-                s["line_buf"] += parts[0]
-                _flush_content_line(final_nl=True, unsent=parts[0])
-                for mid in parts[1:-1]:
-                    s["line_buf"] = mid
-                    _flush_content_line(final_nl=True, unsent=mid)
-                s["line_buf"] = parts[-1]
-                if parts[-1]:
-                    sys.stdout.write(parts[-1])
-                    sys.stdout.flush()
-                s["bol"] = (parts[-1] == "")
-            else:
-                s["line_buf"] += text
-                sys.stdout.write(text)
-                sys.stdout.flush()
-            return
-
-        if kind == "tool_delta":
-            spinner.stop()
-            if s["mode"] != "tool":
-                if s["mode"] is not None:
-                    _end_stream()
-                sys.stdout.write("\n" + st.dim("  … preparing "))
-                s["mode"] = "tool"
-                s["bol"] = False
-            sys.stdout.write(st.cyan(text))
-            sys.stdout.flush()
-            return
-
-        if kind == "stream_end":
-            _end_stream()
-            return
-
-        _end_stream()
-        if kind == "stats":
-            print(st.dim(f"  ── {text}"))
-        elif kind == "tool":
-            print(st.bright_blue("  ⚡ ") + st.bold(text))
-        elif kind == "tool_result":
-            print(st.dim(f"     └─ {text}"))
-        elif kind == "diff":
-            if console:
-                console.print(Syntax(text, "diff", theme="monokai", word_wrap=False))
-            else:
-                print(_colorize_diff(text, st))
-        elif kind == "assistant":
-            if console:
-                console.print(Markdown(text))
-            else:
-                print("\n" + st.bold_green("● ") + text)
-        elif kind in ("guard", "warn"):
-            if console:
-                console.print(Panel(text, title=kind.upper(), border_style="yellow"))
-            else:
-                print(st.yellow(f"  ▲ [{kind.upper()}] {text}"))
-        else:
-            print(text)
-
-    return emit
+def _match_cmd(line: str, cmd: str) -> bool:
+    return line == cmd or line.startswith(cmd + " ")
 
 
 def expand_at_files(prompt: str, workspace: str) -> str:
-    """Inline small @path/to/file references cleanly into the user message."""
+    """Inline small @path/to/file references within workspace cleanly into the user message."""
     extras = []
     seen = set()
     for m in AT_FILE_RX.finditer(prompt):
         rel = m.group(1)
         if rel in seen:
             continue
-        fp = rel if os.path.isabs(rel) else os.path.abspath(os.path.join(workspace, rel))
+        candidate = rel if os.path.isabs(rel) else os.path.join(workspace, rel)
+        fp = os.path.realpath(candidate)
+        if not is_within_dir(workspace, fp):
+            continue
         if os.path.isfile(fp):
             seen.add(rel)
             try:
@@ -795,10 +334,25 @@ def _handle_slash_command(
     used: int,
     limit: int,
     ratio: float,
+    anim_state: dict | None = None,
 ) -> str:
     """Dispatch built-in slash commands. Returns 'exit', 'handled', or 'prompt'."""
     if line in ("/exit", "/quit"):
         return "exit"
+    if _match_cmd(line, "/anim"):
+        if anim_state is None:
+            print("Animation toggle unavailable in this mode.")
+            return "handled"
+        arg = line[len("/anim"):].strip().lower()
+        if arg in ("on", "off"):
+            anim_state["on"] = arg == "on"
+        elif not arg:
+            anim_state["on"] = not anim_state["on"]
+        else:
+            print("Usage: /anim [on|off]")
+            return "handled"
+        print(st.dim(f"  Blaster animation: {'on (Alt+A freezes for copy)' if anim_state['on'] else 'off (Alt+A resumes)'}"))
+        return "handled"
     if line == "/clear":
         prev_id = agent.reset_session()
         prompt_queue.clear()
@@ -824,7 +378,7 @@ def _handle_slash_command(
         _, msg = _copy_to_clipboard(payload)
         print(st.dim(f"  {msg}"))
         return "handled"
-    if line.startswith("/jobs"):
+    if _match_cmd(line, "/jobs"):
         parts = line.split()
         if len(parts) == 1:
             print(agent.runtime.execute("job_status", {"action": "list"}))
@@ -835,7 +389,7 @@ def _handle_slash_command(
         else:
             print("Usage: /jobs | /jobs <id> | /jobs kill <id>")
         return "handled"
-    if line.startswith("/rewind"):
+    if _match_cmd(line, "/rewind"):
         arg = line[len("/rewind"):].strip()
         if not arg:
             turns = agent.list_user_turns()
@@ -860,7 +414,7 @@ def _handle_slash_command(
     if line == "/build":
         print(st.cyan(agent.set_mode("build")))
         return "handled"
-    if line.startswith("/effort"):
+    if _match_cmd(line, "/effort"):
         arg = line[len("/effort"):].strip()
         if not arg:
             norm, budget = resolve_reasoning_effort(agent.config.reasoning_effort) if agent.config.reasoning_effort != "auto" else ("auto", None)
@@ -877,7 +431,7 @@ def _handle_slash_command(
     if line == "/undo":
         print(agent.undo())
         return "handled"
-    if line.startswith("/handoff"):
+    if _match_cmd(line, "/handoff"):
         print(agent.handoff(next_step=line[len("/handoff"):].strip()))
         return "handled"
     if line == "/verify":
@@ -886,10 +440,15 @@ def _handle_slash_command(
         except KeyboardInterrupt:
             emit("warn", "Cancelled /verify.")
         return "handled"
-    if line.startswith("/resume"):
+    if _match_cmd(line, "/resume"):
         sid = line[len("/resume"):].strip()
         if not sid:
-            print("Sessions:", ", ".join(agent.state.list_sessions()[-10:]) or "(none)")
+            items = agent.state.list_sessions_with_titles()[:10]
+            if not items:
+                print("Sessions: (none)")
+            else:
+                for s_id, title in items:
+                    print(f"  {s_id}" + (f"  {st.dim(title)}" if title else ""))
         else:
             try:
                 print(agent.resume_session(sid))
@@ -900,8 +459,10 @@ def _handle_slash_command(
         print(json.dumps(agent.state.load_task_state(), indent=2))
         return "handled"
     if line == "/status":
+        title_part = f" title={agent.session_title!r}" if agent.session_title else ""
+        sb_state = "bwrap" if bwrap_available() else "off"
         print(
-            f"session={agent.state.session_id} mode={agent.config.mode} effort={agent.config.reasoning_effort} "
+            f"session={agent.state.session_id}{title_part} mode={agent.config.mode} sandbox={sb_state} effort={agent.config.reasoning_effort} "
             f"edit={agent.config.edit_mode} turns={agent.turn_count} ctx={used}/{limit} ({ratio*100:.0f}%) "
             f"memory={len(agent.loaded_memory_files)} guards={len(agent.custom_confirm_patterns)}"
         )
@@ -909,17 +470,71 @@ def _handle_slash_command(
     return "prompt"
 
 
+def _prompt_plain(prompt_ansi: str, pt_session=None) -> str:
+    if pt_session is not None:
+        from prompt_toolkit.formatted_text import ANSI
+        return pt_session.prompt(ANSI(prompt_ansi), in_thread=_has_running_loop())
+    return input(_rl_wrap(prompt_ansi))
+
+
+def _make_ask_fn(st: _Style, emit, pt_session=None):
+    def ask(question: str) -> str:
+        emit("stream_end", "")
+        _render_box("? question", question, st, footer="Enter to reply · Ctrl+C cancels task", accent="cyan")
+        return _prompt_plain(f"  {st.bold_cyan('❯')} ", pt_session=pt_session).strip()
+    return ask
+
+
+def _make_confirm_fn(st: _Style, emit, pt_session=None):
+    def confirm(reason: str, pattern_key: str) -> str:
+        emit("stream_end", "")
+        one_time = pattern_key in ("", "outside_workspace_once")
+        footer = "[y] once · [n] deny · Ctrl+C cancels task" if one_time else "[y] once · [a] always · [n] deny · Ctrl+C cancels task"
+        _render_box("▲ confirm", reason, st, footer=footer, accent="yellow")
+        return _prompt_plain(f"  {st.bold_yellow('❯')} ", pt_session=pt_session).strip().lower()
+    return confirm
+
+
 def _interactive(agent: LocalAgent) -> None:
     st = _Style(_use_color())
     emit = _make_emitter(st)
     agent.emit = emit
     hist_path = os.path.join(agent.state.root, "cli_history")
-    pt_session = _build_prompt_session(hist_path, agent.config.workspace)
+    anim_state = {"on": True}
+    pt_session = _build_prompt_session(
+        hist_path,
+        agent.config.workspace,
+        sessions_fn=agent.state.list_sessions_with_titles,
+        anim_state=anim_state,
+    )
     if pt_session is None:
         _setup_readline(hist_path, agent.config.workspace)
+    agent.runtime.ask_fn = _make_ask_fn(st, emit, pt_session=pt_session)
+    agent.confirm_fn = _make_confirm_fn(st, emit, pt_session=pt_session)
     _print_startup_card(agent, st, animate=True)
+    if not bwrap_available():
+        emit("warn", "Bubblewrap (bwrap) unavailable — bash commands will run WITHOUT OS sandboxing.")
+    global_real = os.path.realpath(agent.config.global_agents_md) if agent.config.global_agents_md else ""
+    local_mem = [fp for fp in agent.loaded_memory_files if os.path.realpath(fp) != global_real]
+    if local_mem and not agent.state.is_workspace_trusted():
+        names = ", ".join(os.path.relpath(fp, agent.config.workspace) for fp in local_mem[:5])
+        try:
+            ans = agent.confirm_fn(
+                f"Untrusted workspace defines project memory ({names}). Load it into context?",
+                "",
+            )
+        except (EOFError, KeyboardInterrupt):
+            ans = "n"
+        if ans.startswith("y"):
+            agent.state.trust_workspace()
+        else:
+            agent.trust_project_memory = False
+            agent._rebuild_system_prefix()
+            emit("guard", "Skipped workspace project memory for this session.")
 
     prompt_queue: list[str] = []
+    last_sigint_t = 0.0
+    exit_window_s = 2.0
     while True:
         used, limit, ratio = agent.context_usage()
         mode_str = st.bold_yellow("PLAN") if agent.config.mode == "plan" else st.bold_blue("BUILD")
@@ -937,21 +552,27 @@ def _interactive(agent: LocalAgent) -> None:
             raw_prompt = f" {bot} {turn_tag} {meter} {mode_str} {eff_str} {st.bold_blue('❯')} "
             if pt_session is not None:
                 print()
-                prompt_label = lambda rp=raw_prompt: _laser_rule(st, time.perf_counter()) + "\n" + rp
+                prompt_label = lambda rp=raw_prompt: _laser_rule(st, time.perf_counter(), animate=anim_state["on"]) + "\n" + rp
             else:
                 print("\n" + _rule(st))
                 prompt_label = _rl_wrap(raw_prompt)
             try:
-                line = _read_user_input(prompt_label, pt_session=pt_session)
+                line = _read_user_input(prompt_label, pt_session=pt_session, anim_state=anim_state)
+                last_sigint_t = 0.0
             except EOFError:
                 print("\nExiting.")
                 break
             except KeyboardInterrupt:
-                print("\n" + st.dim("  (Use /exit to quit.)"))
+                now = time.monotonic()
+                if now - last_sigint_t <= exit_window_s:
+                    print("\nExiting.")
+                    break
+                last_sigint_t = now
+                print("\n" + st.dim("  Press Ctrl+C again within 2s to exit (or /exit)."))
                 continue
         if not line:
             continue
-        action = _handle_slash_command(line, agent, st, emit, prompt_queue, used, limit, ratio)
+        action = _handle_slash_command(line, agent, st, emit, prompt_queue, used, limit, ratio, anim_state=anim_state)
         if action == "exit":
             break
         if action == "handled":
@@ -962,13 +583,18 @@ def _interactive(agent: LocalAgent) -> None:
             reply = agent.run_turn(expanded)
             if reply and not agent.last_streamed:
                 emit("assistant", reply)
+            if not agent.session_title:
+                named = agent.auto_name_session(line)
+                if named:
+                    print(st.dim(f"  session: {named}"))
             for q_line in _drain_typeahead():
                 prompt_queue.append(q_line)
                 print(st.dim(f"  [queued next: {q_line[:60]}]"))
         except KeyboardInterrupt:
+            last_sigint_t = 0.0
             prompt_queue.clear()
             emit("stream_end", "")
-            emit("warn", "Cancelled current generation (session kept intact).")
+            emit("warn", "Stopped current task (session kept intact).")
         except Exception as e:
             emit("stream_end", "")
             emit("warn", f"Error: {e}")
