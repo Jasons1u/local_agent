@@ -3,7 +3,8 @@ import os
 import re
 import shlex
 
-_SEP_TOKENS = {";", "&&", "||", "|", "&", "\n"}
+_SEP_TOKENS = {";", "&&", "||", "|", "&", "(", ")", "{", "}", "\n"}
+_LEADING_KEYWORDS = {"if", "then", "elif", "else", "fi", "do", "done", "while", "until", "case", "esac", "!"}
 _WRAPPER_CMDS = {"env", "command", "exec", "nohup", "setsid", "time", "nice", "stdbuf", "timeout"}
 SHELL_CMDS = {"sh", "bash", "zsh", "dash"}
 INTERPRETERS = SHELL_CMDS | {"python", "python3"}
@@ -109,7 +110,7 @@ def parse_shell_pipelines(cmd: str, _depth: int = 0) -> tuple[list[list[list[str
     pipelines: list[list[list[str]]] = []
     ok = True
     try:
-        lex = shlex.shlex(cmd, posix=True, punctuation_chars=";&|\n")
+        lex = shlex.shlex(cmd, posix=True, punctuation_chars=";&|()\n")
         lex.whitespace = " \t\r"
         lex.whitespace_split = True
         lex.commenters = ""
@@ -137,7 +138,9 @@ def parse_shell_pipelines(cmd: str, _depth: int = 0) -> tuple[list[list[list[str
     for tok in tokens:
         if tok == "|":
             _flush_seg()
-        elif tok in _SEP_TOKENS or (tok and all(c in ";&|\n" for c in tok)):
+        elif tok in _SEP_TOKENS or (tok and all(c in ";&|(){}\n" for c in tok)):
+            _flush_pipe()
+        elif not cur_seg and tok in _LEADING_KEYWORDS:
             _flush_pipe()
         else:
             cur_seg.append(tok)
@@ -152,10 +155,22 @@ def parse_shell_pipelines(cmd: str, _depth: int = 0) -> tuple[list[list[list[str
     for pipe in list(pipelines):
         for seg in pipe:
             base, rest = unwrap_command(seg)
-            if base in SHELL_CMDS and "-c" in rest:
-                idx = rest.index("-c")
-                if idx + 1 < len(rest):
-                    sub_pipes, sub_ok = parse_shell_pipelines(rest[idx + 1], _depth + 1)
+            if base in SHELL_CMDS:
+                c_idx = -1
+                inline_cmd = None
+                for idx, tok in enumerate(rest):
+                    if tok == "--":
+                        break
+                    if re.match(r"^-[A-Za-z]*c$", tok):
+                        c_idx = idx
+                        break
+                    m_inline = re.match(r"^-[A-Za-z]*c(.+)$", tok, re.S)
+                    if m_inline:
+                        inline_cmd = m_inline.group(1)
+                        break
+                target_cmd = inline_cmd if inline_cmd is not None else (rest[c_idx + 1] if c_idx != -1 and c_idx + 1 < len(rest) else None)
+                if target_cmd is not None:
+                    sub_pipes, sub_ok = parse_shell_pipelines(target_cmd, _depth + 1)
                     extra.extend(sub_pipes)
                     ok = ok and sub_ok
             elif base == "eval" and rest:
@@ -230,7 +245,11 @@ def is_git_destructive(sub: str, rest: list[str]) -> str | None:
         return "Force-deleting a git branch"
     elif sub == "rebase" and not any(t in ("--continue", "--skip") for t in rest):
         return "Rebasing git history"
-    elif sub == "checkout" and ("-f" in rest or "--force" in rest or ("--" in rest and "." in rest[rest.index("--") + 1 :])):
+    elif sub == "checkout" and (
+        "-f" in rest
+        or "--force" in rest
+        or any(t in (".", "./") for t in rest if t != "--")
+    ):
         return "Discarding working tree changes with git checkout"
     elif sub == "restore" and (
         "--source" in rest or any(t.startswith("--source=") for t in rest) or (

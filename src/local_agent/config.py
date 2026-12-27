@@ -53,6 +53,7 @@ class AgentConfig:
     auto_lint: bool = True             # run ruff (if available) or Python AST check after edits
     enable_docs_tool: bool = True      # owned local doc fetcher/cache (zero telemetry)
     enable_browser_tool: bool = True   # owned isolated Playwright wrapper
+    enable_netbox_tool: bool = True    # lazy ephemeral QEMU/KVM quarantine VM (auto-shown when provisioned)
     enable_screen_tool: bool = False   # placeholder for future screenshot/GUI control backend
     # Optional untracked JSON file mapping pattern_key -> regex string for bash confirmations
     guards_file: str = field(

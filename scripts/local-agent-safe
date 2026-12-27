@@ -63,9 +63,9 @@ BWRAP_ARGS=(
   --tmpfs /tmp
   --tmpfs "$HOME"
   --ro-bind "$HOME/.config/local_agent" "$HOME/.config/local_agent"
-  --bind "$SHARE_DIR" "$HOME/.local/share/local_agent"
-  --bind "$WS" "$WS"
+  --bind "$SHARE_DIR" "$SHARE_DIR"
   --ro-bind "$REPO_DIR" "$REPO_DIR"
+  --bind "$WS" "$WS"
   --chdir "$WS"
 )
 
@@ -75,8 +75,13 @@ BWRAP_ARGS=(
 [ -f "$HOME/.local/bin/local-agent" ] && BWRAP_ARGS+=(--ro-bind "$HOME/.local/bin/local-agent" "$HOME/.local/bin/local-agent")
 [ -d "$HOME/.cache/ms-playwright" ] && BWRAP_ARGS+=(--ro-bind "$HOME/.cache/ms-playwright" "$HOME/.cache/ms-playwright")
 
+SAFE_PATH="$HOME/.local/bin:/usr/local/bin:/usr/bin:/bin"
+if [ -n "${VIRTUAL_ENV:-}" ] && [ -d "$VIRTUAL_ENV/bin" ]; then
+  SAFE_PATH="$VIRTUAL_ENV/bin:$SAFE_PATH"
+fi
+
 exec bwrap "${BWRAP_ARGS[@]}" env \
   HOME="$HOME" \
-  PATH="$HOME/.local/bin:/usr/local/bin:/usr/bin:/bin" \
+  PATH="$SAFE_PATH" \
   PYTHONPATH="$REPO_DIR/src" \
   python3 -m local_agent.cli --workspace "$WS" "${PASS_ARGS[@]}"

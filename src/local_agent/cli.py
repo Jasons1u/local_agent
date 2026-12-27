@@ -13,7 +13,7 @@ import time
 
 from .agent import LocalAgent
 from .config import AgentConfig, EFFORT_BUDGETS, resolve_reasoning_effort
-from .context import is_within_dir, truncate_middle
+from .context import find_git_root, is_within_dir, scan_repo_static, truncate_middle, workspace_trust_fingerprint
 from .eval_runner import run_eval
 from .tools import bwrap_available
 from .tui import (
@@ -33,11 +33,12 @@ from .tui import (
     _use_color,
 )
 
-AT_FILE_RX = re.compile(r"@([A-Za-z0-9_./-]+)")
+AT_FILE_RX = re.compile(r"(?<![A-Za-z0-9_.+-])@([A-Za-z0-9_./-]+)")
 CODE_BLOCK_RX = re.compile(r"```(?:[^\n]*)\n(.*?)```", re.S)
 COMMAND_SPECS: list[tuple[str, str]] = [
     ("/plan", "Switch to read-only PLAN mode"),
     ("/build", "Switch to full BUILD mode"),
+    ("/auto", "Switch to AUTO mode (outside-repo r/w; sensitive paths still prompt)"),
     ("/effort", "Set thinking budget: off | low | med | high | max | N"),
     ("/undo", "Revert file changes from the last turn"),
     ("/handoff", "Clear chat & keep task_state + git status"),
@@ -45,6 +46,8 @@ COMMAND_SPECS: list[tuple[str, str]] = [
     ("/resume", "Resume a saved session by id"),
     ("/rewind", "Fork session back before turn n"),
     ("/jobs", "List, inspect, or kill background jobs"),
+    ("/vm", "VM: start <web|code> | web <url|query> | code [task] | stop | status | run <cmd> | prune"),
+    ("/netbox", "Alias for /vm"),
     ("/copy", "Copy last reply (or '/copy code') to clipboard"),
     ("/anim", "Toggle blaster animation: on | off (off keeps copy smooth)"),
     ("/history", "Show user prompts in this session"),
@@ -67,6 +70,23 @@ _SUBARG_SPECS: dict[str, list[tuple[str, str]]] = {
     "/copy": [("code", "Copy last fenced code block")],
     "/anim": [("on", "Animate blaster bolt"), ("off", "Static blaster (best for copy/paste)")],
     "/jobs": [("kill", "Terminate a background job by id")],
+    "/vm": [
+        ("start", "Start VM: /vm start <web|code>"),
+        ("stop", "Stop internet VM and wipe its overlay"),
+        ("status", "Show VM state and overlay size"),
+        ("web", "Fetch a URL or search/look up a topic inside the internet VM"),
+        ("code", "Open workspace copy in coding VM (optionally with a task)"),
+        ("run", "Run a command inside the internet VM"),
+        ("prune", "Remove leftover overlays from crashed runs"),
+    ],
+    "/netbox": [
+        ("status", "Show Netbox VM state and overlay size"),
+        ("web", "Fetch a URL or search/look up a topic inside the internet VM"),
+        ("code", "Open workspace copy in coding VM (optionally with a task)"),
+        ("run", "Run a command inside the internet VM"),
+        ("stop", "Stop Netbox VM and wipe its overlay"),
+        ("prune", "Remove leftover overlays from crashed runs"),
+    ],
 }
 
 
@@ -113,23 +133,59 @@ def _drain_typeahead() -> list[str]:
     return queued
 
 
-def _list_at_files(prefix: str, workspace: str) -> list[str]:
-    """Return sorted '@relative/path' completion candidates matching prefix within workspace."""
-    base_dir, name_pfx = os.path.split(prefix)
-    search_dir = os.path.realpath(os.path.join(workspace, base_dir) if base_dir else workspace)
-    if not is_within_dir(workspace, search_dir) or not os.path.isdir(search_dir):
-        return []
-    out: list[str] = []
+_AT_SKIP_DIRS = {".git", ".agent_state", "__pycache__", "node_modules", ".venv", "venv", "dist", "build"}
+
+
+def _at_search_root(workspace: str) -> str:
+    return find_git_root(workspace) or os.path.realpath(workspace)
+
+
+def _list_at_files(prefix: str, workspace: str, limit: int = 25) -> list[str]:
+    """Return sorted '@relative/path' completion candidates relative to git repo root (supports nested search)."""
+    root = _at_search_root(workspace)
+    if not prefix or "/" in prefix:
+        base_dir, name_pfx = os.path.split(prefix)
+        search_dir = os.path.realpath(os.path.join(root, base_dir) if base_dir else root)
+        if not is_within_dir(root, search_dir) or not os.path.isdir(search_dir):
+            return []
+        out: list[str] = []
+        try:
+            for entry in sorted(os.listdir(search_dir)):
+                if entry.startswith(".") or not entry.startswith(name_pfx):
+                    continue
+                rel = os.path.join(base_dir, entry) if base_dir else entry
+                full = os.path.join(search_dir, entry)
+                if not is_within_dir(root, full):
+                    continue
+                out.append("@" + rel + ("/" if os.path.isdir(full) else ""))
+                if len(out) >= limit:
+                    break
+        except OSError:
+            return []
+        return out
+
+    q = prefix.lower()
+    prefix_hits: list[str] = []
+    sub_hits: list[str] = []
     try:
-        for entry in sorted(os.listdir(search_dir)):
-            if entry.startswith(".") or not entry.startswith(name_pfx):
-                continue
-            rel = os.path.join(base_dir, entry) if base_dir else entry
-            full = os.path.join(search_dir, entry)
-            out.append("@" + rel + ("/" if os.path.isdir(full) else ""))
+        for r, dirs, files in os.walk(root, followlinks=False):
+            dirs[:] = sorted(d for d in dirs if d not in _AT_SKIP_DIRS and not d.startswith("."))
+            for fn in sorted(files):
+                if fn.startswith("."):
+                    continue
+                fp = os.path.join(r, fn)
+                if os.path.islink(fp) or not is_within_dir(root, fp):
+                    continue
+                rel = os.path.relpath(fp, root)
+                if fn.lower().startswith(q):
+                    prefix_hits.append("@" + rel)
+                elif q in rel.lower():
+                    sub_hits.append("@" + rel)
+                if len(prefix_hits) >= limit:
+                    return prefix_hits[:limit]
     except OSError:
         return []
-    return out
+    return (prefix_hits + sub_hits)[:limit]
 
 
 def _completer(text: str, state: int, workspace: str) -> str | None:
@@ -165,7 +221,17 @@ def _setup_readline(history_path: str, workspace: str) -> None:
         pass
 
 
-def _build_prompt_session(history_path: str, workspace: str, sessions_fn=None, anim_state: dict | None = None):
+def _format_vm_bar(agent: LocalAgent, st: _Style) -> str:
+    nb = agent.runtime.netbox
+    specs = st.bold(f"({nb.ram_mb}MB cap {nb.disk_cap})")
+    if agent.runtime.web_via_vm and nb.is_running():
+        return f"  {st.bold_green('VM:web on')} {specs}  │  {st.bold('/vm stop')}"
+    state = nb.state_label()
+    badge = st.bold_cyan(f"VM:{state}") if state == "ready" else st.yellow(f"VM:{state}")
+    return f"  {badge} {specs}  │  {st.bold('/vm start <web|code>')}"
+
+
+def _build_prompt_session(history_path: str, workspace: str, sessions_fn=None, anim_state: dict | None = None, bottom_toolbar_fn=None):
     """Build an inline prompt_toolkit session with live Solarized Dark '/' command, '/resume', & '@file' menus."""
     if not sys.stdin.isatty() or not sys.stdout.isatty():
         return None
@@ -189,6 +255,16 @@ def _build_prompt_session(history_path: str, workspace: str, sessions_fn=None, a
                     for sid, title in sessions_fn()[:15]:
                         if not q or q in sid.lower() or q in title.lower():
                             yield Completion(sid, start_position=-len(rest), display_meta=title or "untitled")
+                    return
+                if cmd in ("/vm", "/netbox") and rest.startswith("start "):
+                    sub = rest[len("start "):]
+                    if " " not in sub:
+                        for opt, desc in (
+                            ("web", "Start 1GB internet VM for web fetches in this session"),
+                            ("code", "Open workspace copy in disposable coding VM"),
+                        ):
+                            if opt.startswith(sub):
+                                yield Completion(opt, start_position=-len(sub), display_meta=desc)
                     return
                 if " " not in rest and cmd in _SUBARG_SPECS:
                     for opt, desc in _SUBARG_SPECS[cmd]:
@@ -215,6 +291,8 @@ def _build_prompt_session(history_path: str, workspace: str, sessions_fn=None, a
         "completion-menu.meta.completion.current": "bg:#002b36 #93a1a1",
         "scrollbar.background": "bg:#002b36",
         "scrollbar.button": "bg:#586e75",
+        "bottom-toolbar": "bg:#073642 #eee8d5 noreverse",
+        "bottom-toolbar.text": "bg:#073642 #eee8d5 noreverse",
     })
     kb = KeyBindings()
     if anim_state is not None:
@@ -223,15 +301,19 @@ def _build_prompt_session(history_path: str, workspace: str, sessions_fn=None, a
             anim_state["on"] = not anim_state["on"]
             event.app.invalidate()
 
-    return PromptSession(
-        history=FileHistory(history_path),
-        completer=_SlashAndFileCompleter(),
-        complete_while_typing=True,
-        reserve_space_for_menu=7,
-        refresh_interval=0,
-        key_bindings=kb,
-        style=pt_style,
-    )
+    pt_kwargs: dict = {
+        "history": FileHistory(history_path),
+        "completer": _SlashAndFileCompleter(),
+        "complete_while_typing": True,
+        "reserve_space_for_menu": 7,
+        "refresh_interval": 0,
+        "key_bindings": kb,
+        "style": pt_style,
+    }
+    if bottom_toolbar_fn is not None:
+        from prompt_toolkit.formatted_text import ANSI
+        pt_kwargs["bottom_toolbar"] = lambda: ANSI(bottom_toolbar_fn())
+    return PromptSession(**pt_kwargs)
 
 
 def _has_running_loop() -> bool:
@@ -303,25 +385,35 @@ def _match_cmd(line: str, cmd: str) -> bool:
 
 
 def expand_at_files(prompt: str, workspace: str) -> str:
-    """Inline small @path/to/file references within workspace cleanly into the user message."""
+    """Inline small @path/to/file references relative to workspace or git repo root."""
+    repo_root = _at_search_root(workspace)
     extras = []
     seen = set()
     for m in AT_FILE_RX.finditer(prompt):
         rel = m.group(1)
         if rel in seen:
             continue
-        candidate = rel if os.path.isabs(rel) else os.path.join(workspace, rel)
-        fp = os.path.realpath(candidate)
-        if not is_within_dir(workspace, fp):
+        candidates = [rel] if os.path.isabs(rel) else [os.path.join(workspace, rel), os.path.join(repo_root, rel)]
+        fp = None
+        for cand in candidates:
+            resolved = os.path.realpath(cand)
+            if is_within_dir(repo_root, resolved) and os.path.isfile(resolved):
+                fp = resolved
+                break
+        if fp is None:
             continue
-        if os.path.isfile(fp):
-            seen.add(rel)
-            try:
-                with open(fp, encoding="utf-8", errors="replace") as f:
-                    content = truncate_middle(f.read(), 3000)
-                extras.append(f"\n\n--- @{rel} ---\n{content}")
-            except OSError:
-                pass
+        seen.add(rel)
+        try:
+            with open(fp, "rb") as fb:
+                sample = fb.read(4096)
+                if b"\x00" in sample:
+                    continue
+                raw = sample + fb.read()
+            content = truncate_middle(raw.decode("utf-8", errors="replace"), 3000)
+            label = os.path.relpath(fp, repo_root)
+            extras.append(f"\n\n--- @{label} ---\n{content}")
+        except OSError:
+            pass
     return prompt + "".join(extras)
 
 
@@ -378,14 +470,97 @@ def _handle_slash_command(
         _, msg = _copy_to_clipboard(payload)
         print(st.dim(f"  {msg}"))
         return "handled"
+    if _match_cmd(line, "/vm") or _match_cmd(line, "/netbox"):
+        prefix = "/vm" if _match_cmd(line, "/vm") else "/netbox"
+        rest = line[len(prefix):].strip()
+        if not rest or rest.lower() == "status":
+            print(_strip_terminal_escapes(agent.runtime.netbox.status()))
+        elif _match_cmd(rest, "start"):
+            target = rest[len("start"):].strip().lower()
+            if target == "web":
+                emit("wait", "Starting internet VM...")
+                try:
+                    agent.runtime.netbox.ensure_started()
+                    agent.runtime.web_via_vm = True
+                    emit("stream_end", "")
+                    print(st.green("  Web VM running — http(s) lookup_docs now route through it for this session."))
+                except Exception as e:
+                    emit("stream_end", "")
+                    print(f"Error: {e}")
+            elif target == "code":
+                repo_root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+                vm_script = os.path.join(repo_root, "scripts", "local-agent-vm")
+                if os.path.isfile(vm_script) and os.access(vm_script, os.X_OK) and agent.runtime.netbox.available():
+                    fwd = [vm_script, "--workspace", agent.config.workspace, "--url", agent.config.base_url]
+                    if agent.config.model:
+                        fwd.extend(["--model", agent.config.model])
+                    agent.runtime.web_via_vm = False
+                    agent.runtime.netbox.stop()
+                    os.execv(vm_script, fwd)
+                print("Error: coding VM is not set up. Run ./scripts/local-agent-vm --setup")
+            else:
+                print("Usage: /vm start <web|code>")
+        elif rest.lower() == "stop":
+            agent.runtime.web_via_vm = False
+            print(_strip_terminal_escapes(agent.runtime.netbox.stop()))
+        elif rest.lower() == "prune":
+            n = agent.runtime.netbox.prune_stale_runs()
+            print(f"Pruned {n} stale Netbox overlay(s).")
+        elif _match_cmd(rest, "web"):
+            target = rest[3:].strip()
+            if not target:
+                print("Usage: /vm web <url or query>")
+            elif target.startswith(("http://", "https://")):
+                emit("wait", "Fetching URL inside internet VM...")
+                out = _strip_terminal_escapes(agent.runtime.netbox.fetch_url(target))
+                emit("stream_end", "")
+                print(out)
+            else:
+                emit("wait", "Starting internet VM...")
+                try:
+                    agent.runtime.netbox.ensure_started()
+                    agent.runtime.web_via_vm = True
+                    emit("stream_end", "")
+                    prompt_queue.append(
+                        f"Use the quarantined netbox internet VM (not host bash) to look up/research: {target}"
+                    )
+                except Exception as e:
+                    emit("stream_end", "")
+                    print(f"Error: {e}")
+        elif _match_cmd(rest, "code"):
+            task = rest[4:].strip()
+            repo_root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+            vm_script = os.path.join(repo_root, "scripts", "local-agent-vm")
+            if os.path.isfile(vm_script) and os.access(vm_script, os.X_OK) and agent.runtime.netbox.available():
+                fwd = [vm_script, "--workspace", agent.config.workspace, "--url", agent.config.base_url]
+                if agent.config.model:
+                    fwd.extend(["--model", agent.config.model])
+                if task:
+                    os.environ["LOCAL_AGENT_TASK"] = task
+                agent.runtime.web_via_vm = False
+                agent.runtime.netbox.stop()
+                os.execv(vm_script, fwd)
+            print("Error: coding VM is not set up. Run ./scripts/local-agent-vm --setup")
+        elif _match_cmd(rest, "run"):
+            cmd = rest[3:].strip()
+            if not cmd:
+                print("Usage: /vm run <command>")
+            else:
+                emit("wait", "Running command inside internet VM...")
+                out = _strip_terminal_escapes(agent.runtime.netbox.run(cmd, timeout_s=agent.config.bash_timeout_s))
+                emit("stream_end", "")
+                print(out)
+        else:
+            print("Usage: /vm [start <web|code> | web <url|query> | code [task] | stop | status | run <cmd> | prune]")
+        return "handled"
     if _match_cmd(line, "/jobs"):
         parts = line.split()
         if len(parts) == 1:
-            print(agent.runtime.execute("job_status", {"action": "list"}))
+            print(_strip_terminal_escapes(agent.runtime.execute("job_status", {"action": "list"})))
         elif len(parts) == 2:
-            print(agent.runtime.execute("job_status", {"action": "status", "job_id": parts[1]}))
+            print(_strip_terminal_escapes(agent.runtime.execute("job_status", {"action": "status", "job_id": parts[1]})))
         elif len(parts) == 3 and parts[1] == "kill":
-            print(agent.runtime.execute("job_status", {"action": "kill", "job_id": parts[2]}))
+            print(_strip_terminal_escapes(agent.runtime.execute("job_status", {"action": "kill", "job_id": parts[2]})))
         else:
             print("Usage: /jobs | /jobs <id> | /jobs kill <id>")
         return "handled"
@@ -410,6 +585,9 @@ def _handle_slash_command(
         return "handled"
     if line == "/plan":
         print(st.yellow(agent.set_mode("plan")))
+        return "handled"
+    if line == "/auto":
+        print(st.yellow(agent.set_mode("auto")))
         return "handled"
     if line == "/build":
         print(st.cyan(agent.set_mode("build")))
@@ -461,8 +639,9 @@ def _handle_slash_command(
     if line == "/status":
         title_part = f" title={agent.session_title!r}" if agent.session_title else ""
         sb_state = "bwrap" if bwrap_available() else "off"
+        nb_state = agent.runtime.netbox.state_label()
         print(
-            f"session={agent.state.session_id}{title_part} mode={agent.config.mode} sandbox={sb_state} effort={agent.config.reasoning_effort} "
+            f"session={agent.state.session_id}{title_part} mode={agent.config.mode} sandbox={sb_state} netbox={nb_state} effort={agent.config.reasoning_effort} "
             f"edit={agent.config.edit_mode} turns={agent.turn_count} ctx={used}/{limit} ({ratio*100:.0f}%) "
             f"memory={len(agent.loaded_memory_files)} guards={len(agent.custom_confirm_patterns)}"
         )
@@ -488,14 +667,14 @@ def _make_ask_fn(st: _Style, emit, pt_session=None):
 def _make_confirm_fn(st: _Style, emit, pt_session=None):
     def confirm(reason: str, pattern_key: str) -> str:
         emit("stream_end", "")
-        one_time = pattern_key in ("", "outside_workspace_once")
+        one_time = pattern_key in ("", "outside_workspace_once", "network_access")
         footer = "[y] once · [n] deny · Ctrl+C cancels task" if one_time else "[y] once · [a] always · [n] deny · Ctrl+C cancels task"
         _render_box("▲ confirm", reason, st, footer=footer, accent="yellow")
         return _prompt_plain(f"  {st.bold_yellow('❯')} ", pt_session=pt_session).strip().lower()
     return confirm
 
 
-def _interactive(agent: LocalAgent) -> None:
+def _interactive(agent: LocalAgent, pre_scan: dict | None = None) -> None:
     st = _Style(_use_color())
     emit = _make_emitter(st)
     agent.emit = emit
@@ -506,6 +685,7 @@ def _interactive(agent: LocalAgent) -> None:
         agent.config.workspace,
         sessions_fn=agent.state.list_sessions_with_titles,
         anim_state=anim_state,
+        bottom_toolbar_fn=lambda: _format_vm_bar(agent, st),
     )
     if pt_session is None:
         _setup_readline(hist_path, agent.config.workspace)
@@ -514,30 +694,87 @@ def _interactive(agent: LocalAgent) -> None:
     _print_startup_card(agent, st, animate=True)
     if not bwrap_available():
         emit("warn", "Bubblewrap (bwrap) unavailable — bash commands will run WITHOUT OS sandboxing.")
-    global_real = os.path.realpath(agent.config.global_agents_md) if agent.config.global_agents_md else ""
-    local_mem = [fp for fp in agent.loaded_memory_files if os.path.realpath(fp) != global_real]
-    if local_mem and not agent.state.is_workspace_trusted():
-        names = ", ".join(os.path.relpath(fp, agent.config.workspace) for fp in local_mem[:5])
+    if os.path.realpath(agent.config.workspace) == os.path.realpath(os.path.expanduser("~")):
+        emit("warn", "Workspace is your home directory (~) — the entire home folder will be writable inside the sandbox.")
+    trust_fp = workspace_trust_fingerprint(agent.config.workspace)
+    if not agent.state.is_workspace_trusted(fingerprint=trust_fp):
+        repo_root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+        vm_script = os.path.join(repo_root, "scripts", "local-agent-vm")
+        has_vm = os.path.isfile(vm_script) and os.access(vm_script, os.X_OK) and agent.runtime.netbox.available()
+        footer = "[t] trust · [y] scan · [v] VM · [c] untrusted · [n] exit" if has_vm else "[t] trust · [y] scan · [c] untrusted · [n] exit"
         try:
-            ans = agent.confirm_fn(
-                f"Untrusted workspace defines project memory ({names}). Load it into context?",
-                "",
+            _render_box(
+                "untrusted workspace",
+                f"{os.path.abspath(agent.config.workspace)}\nNew or changed trust files (AGENTS.md / .agent_memory / git config / hooks).",
+                st,
+                footer=footer,
+                accent="yellow",
             )
+            ans = _prompt_plain(f"  {st.bold_yellow('❯')} ", pt_session=pt_session).strip().lower()
         except (EOFError, KeyboardInterrupt):
             ans = "n"
+
+        if ans.startswith("n"):
+            print("Exiting.")
+            return
+        if ans.startswith("v") and has_vm:
+            fwd = [vm_script, "--workspace", agent.config.workspace, "--url", agent.config.base_url]
+            if agent.config.model:
+                fwd.extend(["--model", agent.config.model])
+            agent.runtime.web_via_vm = False
+            agent.runtime.netbox.stop()
+            os.execv(vm_script, fwd)
+
+        go_ans = ans
         if ans.startswith("y"):
-            agent.state.trust_workspace()
+            emit("wait", "Scanning repo...")
+            try:
+                report = agent.investigate_repo(static_scan=pre_scan)
+            except KeyboardInterrupt:
+                report = "Investigation cancelled."
+            except Exception as e:
+                report = f"Investigation failed: {e}"
+            emit("stream_end", "")
+            _render_box("scan report", report, st, accent="cyan")
+            try:
+                _render_box(
+                    "continue?",
+                    "Trust this repo or stay in read-only PLAN mode?",
+                    st,
+                    footer="[t] trust · [c] untrusted (PLAN) · [n] exit",
+                    accent="yellow",
+                )
+                go_ans = _prompt_plain(f"  {st.bold_yellow('❯')} ", pt_session=pt_session).strip().lower()
+            except (EOFError, KeyboardInterrupt):
+                go_ans = "n"
+
+        if go_ans.startswith("n"):
+            print("Exiting.")
+            return
+        if go_ans.startswith(("t", "y")):
+            agent.state.trust_workspace(fingerprint=trust_fp)
+            agent.trust_project_memory = True
+            agent.ignore_shipped_state = False
+            agent._rebuild_system_prefix()
         else:
             agent.trust_project_memory = False
-            agent._rebuild_system_prefix()
-            emit("guard", "Skipped workspace project memory for this session.")
+            agent.ignore_shipped_state = True
+            agent.set_mode("plan")
+            emit("guard", "Untrusted mode: PLAN only, project memory and shipped .agent_state ignored.")
 
     prompt_queue: list[str] = []
+    init_task = os.environ.pop("LOCAL_AGENT_TASK", "").strip()
+    if init_task:
+        prompt_queue.append(init_task)
     last_sigint_t = 0.0
     exit_window_s = 2.0
     while True:
         used, limit, ratio = agent.context_usage()
-        mode_str = st.bold_yellow("PLAN") if agent.config.mode == "plan" else st.bold_blue("BUILD")
+        mode_str = (
+            st.bold_yellow("PLAN")
+            if agent.config.mode == "plan"
+            else (st.bold_green("AUTO") if agent.config.mode == "auto" else st.bold_blue("BUILD"))
+        )
         eff_raw = agent.config.reasoning_effort
         eff_short = "med" if eff_raw == "medium" else (f"{eff_raw}t" if eff_raw.isdigit() else eff_raw)
         eff_str = st.violet(eff_short)
@@ -555,6 +792,7 @@ def _interactive(agent: LocalAgent) -> None:
                 prompt_label = lambda rp=raw_prompt: _laser_rule(st, time.perf_counter(), animate=anim_state["on"]) + "\n" + rp
             else:
                 print("\n" + _rule(st))
+                print(_format_vm_bar(agent, st))
                 prompt_label = _rl_wrap(raw_prompt)
             try:
                 line = _read_user_input(prompt_label, pt_session=pt_session, anim_state=anim_state)
@@ -605,7 +843,7 @@ def main() -> None:
     parser.add_argument("--url", default=None, help="OpenAI-compatible base URL (default: http://127.0.0.1:8080/v1)")
     parser.add_argument("--model", default=None)
     parser.add_argument("--workspace", default=os.getcwd())
-    parser.add_argument("--mode", choices=["plan", "build"], default="build")
+    parser.add_argument("--mode", choices=["plan", "build", "auto"], default="build")
     parser.add_argument("--effort", default="medium", help="Thinking effort: off, low, med, high, max, auto, or token budget int")
     parser.add_argument("--edit-mode", choices=["exact", "hashline"], default="exact")
     parser.add_argument("--context-limit", type=int, default=None, help="Override detected server context limit")
@@ -658,7 +896,8 @@ def main() -> None:
         print(json.dumps(summary, indent=2))
         return
 
-    _interactive(LocalAgent(cfg, stream=not args.no_stream))
+    pre_scan = scan_repo_static(cfg.workspace)
+    _interactive(LocalAgent(cfg, stream=not args.no_stream), pre_scan=pre_scan)
 
 
 if __name__ == "__main__":

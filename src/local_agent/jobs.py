@@ -51,16 +51,18 @@ class JobManager:
         jid = uuid.uuid4().hex[:8]
         log_path = os.path.join(self.logs_dir, f"{jid}.log")
         log_f = open(log_path, "w", encoding="utf-8", errors="replace")
-        proc = subprocess.Popen(
-            popen_args if popen_args is not None else command,
-            shell=(popen_args is None),
-            cwd=self.workspace,
-            stdout=log_f,
-            stderr=subprocess.STDOUT,
-            env=safe_subprocess_env(),
-            start_new_session=True,
-        )
-        log_f.close()  # child inherits fd
+        try:
+            proc = subprocess.Popen(
+                popen_args if popen_args is not None else command,
+                shell=(popen_args is None),
+                cwd=self.workspace,
+                stdout=log_f,
+                stderr=subprocess.STDOUT,
+                env=safe_subprocess_env(),
+                start_new_session=True,
+            )
+        finally:
+            log_f.close()  # child inherits fd
         job = BgJob(job_id=jid, command=command, pid=proc.pid, log_path=log_path, started_at=time.time(), proc=proc)
         self.jobs[jid] = job
         return job

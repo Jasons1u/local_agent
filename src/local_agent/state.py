@@ -73,8 +73,12 @@ class StateStore:
         self.task_state_path = os.path.join(self.root, "task_state.json")
         # Never auto-trust permissions.json inside a writable workspace; caller passes a trusted path or stays in-memory.
         self.permissions_path = permissions_path
+        for p in (self.root, self.sessions_dir, self.backups_root):
+            if os.path.islink(p) or not is_within_dir(self.workspace, p):
+                raise PermissionError(f"Refusing to use symlinked/escaped state path: {p}")
         os.makedirs(self.sessions_dir, exist_ok=True)
         os.makedirs(self.backups_root, exist_ok=True)
+        self._ensure_git_exclude(state_dir_name)
 
         self.session_id = ""
         self.session_path = ""
@@ -84,6 +88,30 @@ class StateStore:
         self.session_created_files: set[str] = set()
         self.switch_session(session_id or _make_session_id())
         self.allowed_patterns: set[str] = self._load_permissions()
+
+    def _ensure_git_exclude(self, state_dir_name: str) -> None:
+        """Keep state_dir_name out of git status/commits without touching tracked .gitignore."""
+        git_dir = os.path.join(self.workspace, ".git")
+        info_dir = os.path.join(git_dir, "info")
+        exclude_path = os.path.join(info_dir, "exclude")
+        if os.path.islink(git_dir) or not os.path.isdir(git_dir):
+            return
+        if os.path.islink(info_dir) or not os.path.isdir(info_dir) or os.path.islink(exclude_path):
+            return
+        entry = state_dir_name.rstrip("/") + "/"
+        try:
+            existing = ""
+            if os.path.isfile(exclude_path):
+                with open(exclude_path, encoding="utf-8", errors="ignore") as f:
+                    existing = f.read()
+            lines = {ln.strip() for ln in existing.splitlines()}
+            if entry in lines or state_dir_name.rstrip("/") in lines:
+                return
+            prefix = "\n" if existing and not existing.endswith("\n") else ""
+            with open(exclude_path, "a", encoding="utf-8") as f:
+                f.write(f"{prefix}{entry}\n")
+        except OSError:
+            pass
 
     def switch_session(self, session_id: str) -> str:
         """Point store at session_id and reset per-session undo/snapshot tracking."""
@@ -135,14 +163,20 @@ class StateStore:
             return set(by_ws.get(self._workspace_key(), []))
         return set()
 
-    def is_workspace_trusted(self) -> bool:
+    def is_workspace_trusted(self, fingerprint: str | None = None) -> bool:
         if not self.permissions_path:
             return True
         data = _read_json(self.permissions_path, {})
-        trusted = data.get("trusted_workspaces") if isinstance(data, dict) else None
-        return isinstance(trusted, list) and self._workspace_key() in trusted
+        if not isinstance(data, dict):
+            return False
+        ws_key = self._workspace_key()
+        if fingerprint:
+            fps = data.get("trusted_fingerprints")
+            return isinstance(fps, dict) and fps.get(ws_key) == fingerprint
+        trusted = data.get("trusted_workspaces")
+        return isinstance(trusted, list) and ws_key in trusted
 
-    def trust_workspace(self) -> None:
+    def trust_workspace(self, fingerprint: str | None = None) -> None:
         if not self.permissions_path:
             return
         try:
@@ -150,9 +184,14 @@ class StateStore:
             data = _read_json(self.permissions_path, {})
             if not isinstance(data, dict):
                 data = {}
+            ws_key = self._workspace_key()
             trusted = set(data.get("trusted_workspaces") or []) if isinstance(data.get("trusted_workspaces"), list) else set()
-            trusted.add(self._workspace_key())
+            trusted.add(ws_key)
             data["trusted_workspaces"] = sorted(trusted)
+            if fingerprint:
+                fps = data.get("trusted_fingerprints") if isinstance(data.get("trusted_fingerprints"), dict) else {}
+                fps[ws_key] = fingerprint
+                data["trusted_fingerprints"] = fps
             _write_json_atomic(self.permissions_path, data)
         except OSError:
             pass

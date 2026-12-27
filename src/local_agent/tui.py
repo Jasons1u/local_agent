@@ -12,7 +12,9 @@ from .tools import bwrap_available
 
 _TERM_ESC_RX = re.compile(
     r"\x1b(?:\][^\x07\x1b]*(?:\x07|\x1b\\)|\[[0-?]*[ -/]*[@-~]|[@-Z\\-_])"
-    r"|[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]"
+    r"|\x9d[^\x07\x9c]*(?:\x07|\x9c|\x1b\\)"
+    r"|\x9b[0-?]*[ -/]*[@-~]"
+    r"|[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f]"
 )
 _ANSI_RX = re.compile(r"\033\[[0-9;]*m")
 BOLD_RX = re.compile(r"\*\*([^*\n]+)\*\*")
@@ -543,7 +545,8 @@ def _make_emitter(st: _Style):
                 print("\n" + st.bold_green("● ") + text)
         elif kind in ("guard", "warn"):
             if console:
-                console.print(Panel(text, title=kind.upper(), border_style="yellow"))
+                from rich.markup import escape as rich_escape
+                console.print(Panel(rich_escape(text), title=kind.upper(), border_style="yellow"))
             else:
                 print(st.yellow(f"  ▲ [{kind.upper()}] {text}"))
         else:
@@ -554,6 +557,9 @@ def _make_emitter(st: _Style):
 
 def _render_box(title: str, body: str, st: _Style, footer: str = "", accent: str = "cyan") -> None:
     """Print a clean Solarized Dark rounded box wrapped to terminal width."""
+    title = _strip_terminal_escapes(title)
+    body = _strip_terminal_escapes(body)
+    footer = _strip_terminal_escapes(footer)
     w = _term_width(76)
     inner = w - 2
     color = st.bold_yellow if accent == "yellow" else st.bold_cyan

@@ -44,7 +44,8 @@ def resolve_public_http_ip(url: str) -> tuple[bool, str, str]:
         except ValueError:
             return False, f"invalid resolved IP '{ip_str}'.", ""
         if (
-            ip.is_private
+            not ip.is_global
+            or ip.is_private
             or ip.is_loopback
             or ip.is_link_local
             or ip.is_multicast
@@ -65,7 +66,8 @@ def is_public_http_url(url: str) -> tuple[bool, str]:
 
 class _PinnedHTTPConnection(http.client.HTTPConnection):
     def connect(self) -> None:
-        ok, reason, ip = resolve_public_http_ip(f"http://{self.host}:{self.port}/")
+        host_fmt = f"[{self.host}]" if ":" in self.host else self.host
+        ok, reason, ip = resolve_public_http_ip(f"http://{host_fmt}:{self.port}/")
         if not ok:
             raise urllib.error.URLError(reason)
         self.sock = socket.create_connection((ip, self.port), self.timeout, self.source_address)
@@ -73,7 +75,8 @@ class _PinnedHTTPConnection(http.client.HTTPConnection):
 
 class _PinnedHTTPSConnection(http.client.HTTPSConnection):
     def connect(self) -> None:
-        ok, reason, ip = resolve_public_http_ip(f"https://{self.host}:{self.port}/")
+        host_fmt = f"[{self.host}]" if ":" in self.host else self.host
+        ok, reason, ip = resolve_public_http_ip(f"https://{host_fmt}:{self.port}/")
         if not ok:
             raise urllib.error.URLError(reason)
         raw = socket.create_connection((ip, self.port), self.timeout, self.source_address)
@@ -200,7 +203,13 @@ class DocsFetcher:
             try:
                 with opener.open(req, timeout=self.timeout_s) as resp:
                     ctype = resp.headers.get("Content-Type", "")
-                    raw = resp.read(2_000_000).decode("utf-8", errors="replace")
+                    low_ct = ctype.lower()
+                    if any(low_ct.startswith(pfx) for pfx in ("image/", "audio/", "video/", "application/octet-stream", "application/pdf", "application/zip")):
+                        return f"Error: unsupported binary content type ({ctype}) at {url}."
+                    raw_bytes = resp.read(2_000_000)
+                    if b"\x00" in raw_bytes[:4096]:
+                        return f"Error: binary response (not cached) from {url}."
+                    raw = raw_bytes.decode("utf-8", errors="replace")
             except (urllib.error.URLError, urllib.error.HTTPError, OSError) as e:
                 return f"Error fetching {url}: {e}"
             text = html_to_text(raw) if ("html" in ctype.lower() or "<html" in raw[:500].lower()) else raw.strip()

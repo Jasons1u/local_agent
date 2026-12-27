@@ -1,0 +1,703 @@
+#!/usr/bin/env bash
+# Ephemeral QEMU/KVM VM launcher for local-agent (bounded storage, offline except LLM port).
+#
+# Storage model:
+#   - One read-only Debian 12 base image under ~/.local/share/local_agent/vm/base.qcow2
+#   - One thin qcow2 overlay per run (hard-capped, default 10G), deleted on exit
+#   - Target workspace mounted rw via 9p; local-agent source mounted ro via 9p
+#   - No internet and no host loopback access except the single LLM port via ssh -R
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd)"
+REPO_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
+
+VM_DIR="${LOCAL_AGENT_VM_DIR:-$HOME/.local/share/local_agent/vm}"
+BASE_IMG="$VM_DIR/base.qcow2"
+SSH_KEY="$VM_DIR/id_ed25519"
+RUNS_DIR="$VM_DIR/runs"
+PATCHES_DIR="$VM_DIR/patches"
+HISTORY_DIR="$VM_DIR/history"
+
+DEBIAN_BASE_URL="https://cloud.debian.org/images/cloud/bookworm/latest"
+DEBIAN_IMG_NAME="debian-12-generic-amd64.qcow2"
+
+MODE="run"
+WS="$PWD"
+LLM_URL="${LOCAL_AGENT_URL:-http://127.0.0.1:8080/v1}"
+DISK_CAP="10G"
+RAM_MB="4096"
+CPUS="4"
+PASS_ARGS=()
+
+usage() {
+  cat <<'EOF'
+Usage:
+  local-agent-vm --setup [--disk SIZE] [--ram MB] [--cpus N]
+  local-agent-vm --status
+  local-agent-vm --prune
+  local-agent-vm [--workspace DIR] [--url URL] [--disk SIZE] [--ram MB] [--cpus N] [-- <local-agent args>]
+
+Options:
+  --setup          Download Debian 12 cloud image (SHA512-verified), install agent deps, freeze base.qcow2 (read-only)
+  --status         Show VM directory and overlay disk usage
+  --prune          Remove any leftover ephemeral overlays from crashed runs
+  --workspace DIR  Host directory mounted read-only and copied into the throwaway VM (default: current directory)
+  --url URL        Host LLM API URL forwarded as the only reachable endpoint (default: http://127.0.0.1:8080/v1)
+  --disk SIZE      Hard virtual disk cap for ephemeral overlay (default: 10G)
+  --ram MB         Guest RAM in MB (default: 4096)
+  --cpus N         Guest vCPU count (default: 4)
+EOF
+}
+
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --setup) MODE="setup"; shift ;;
+    --status) MODE="status"; shift ;;
+    --prune) MODE="prune"; shift ;;
+    -h|--help) usage; exit 0 ;;
+    --workspace) WS="${2:?missing value for --workspace}"; shift 2 ;;
+    --workspace=*) WS="${1#--workspace=}"; shift ;;
+    --url) LLM_URL="${2:?missing value for --url}"; shift 2 ;;
+    --url=*) LLM_URL="${1#--url=}"; shift ;;
+    --disk) DISK_CAP="${2:?missing value for --disk}"; shift 2 ;;
+    --disk=*) DISK_CAP="${1#--disk=}"; shift ;;
+    --ram) RAM_MB="${2:?missing value for --ram}"; shift 2 ;;
+    --ram=*) RAM_MB="${1#--ram=}"; shift ;;
+    --cpus) CPUS="${2:?missing value for --cpus}"; shift 2 ;;
+    --cpus=*) CPUS="${1#--cpus=}"; shift ;;
+    --) shift; PASS_ARGS+=("$@"); break ;;
+    *) PASS_ARGS+=("$1"); shift ;;
+  esac
+done
+
+prune_stale_runs() {
+  [ -d "$RUNS_DIR" ] || return 0
+  local d pid
+  for d in "$RUNS_DIR"/run.*; do
+    [ -d "$d" ] || continue
+    [ -f "$d/KEEP" ] && continue
+    if [ -f "$d/qemu.pid" ]; then
+      pid="$(cat "$d/qemu.pid" 2>/dev/null || true)"
+      if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; then
+        continue
+      fi
+    fi
+    rm -rf "$d"
+  done
+}
+
+if [ "$MODE" = "prune" ]; then
+  prune_stale_runs
+  echo "Pruned stale overlays in $RUNS_DIR"
+  exit 0
+fi
+
+if [ "$MODE" = "status" ]; then
+  mkdir -p "$VM_DIR" "$RUNS_DIR"
+  echo "VM dir: $VM_DIR"
+  du -sh "$VM_DIR" 2>/dev/null || true
+  if [ -f "$BASE_IMG" ]; then
+    echo "Base image: $(ls -lh "$BASE_IMG" | awk '{print $5, $1, $9}')"
+  else
+    echo "Base image: not set up (run with --setup)"
+  fi
+  echo "Active/leftover run dirs:"
+  ls -la "$RUNS_DIR"
+  exit 0
+fi
+
+require_cmd() {
+  if ! command -v "$1" >/dev/null 2>&1; then
+    echo "Missing required command: $1" >&2
+    echo "On Ubuntu/Debian: sudo apt install -y qemu-system-x86 qemu-utils cloud-image-utils curl openssh-client" >&2
+    exit 1
+  fi
+}
+
+pick_free_port() {
+  python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1]); s.close()'
+}
+
+parse_llm_url() {
+  python3 - "$LLM_URL" <<'EOF'
+import sys, urllib.parse
+u = urllib.parse.urlparse(sys.argv[1])
+if u.scheme not in ("http", "https") or not u.hostname:
+    sys.exit("Error: --url must be an http:// or https:// URL (e.g. http://127.0.0.1:8080/v1)")
+port = u.port or (443 if u.scheme == "https" else 80)
+path = u.path or "/v1"
+print(f"{u.scheme}\t{u.hostname}\t{port}\t{path}")
+EOF
+}
+
+if [ "$MODE" = "setup" ]; then
+  require_cmd qemu-system-x86_64
+  require_cmd qemu-img
+  require_cmd cloud-localds
+  require_cmd curl
+  require_cmd sha512sum
+  require_cmd ssh-keygen
+
+  if [ ! -r /dev/kvm ] || [ ! -w /dev/kvm ]; then
+    echo "Error: /dev/kvm is not accessible. Check VT-x/AMD-V and kvm group membership." >&2
+    exit 1
+  fi
+
+  mkdir -p "$VM_DIR" "$RUNS_DIR"
+  chmod 0700 "$VM_DIR"
+
+  if [ ! -f "$SSH_KEY" ]; then
+    ssh-keygen -q -t ed25519 -N "" -f "$SSH_KEY" -C "local-agent-vm"
+  fi
+  PUBKEY="$(cat "${SSH_KEY}.pub")"
+  HOST_UID="$(id -u)"
+  HOST_GID="$(id -g)"
+
+  CACHED_IMG="$VM_DIR/$DEBIAN_IMG_NAME"
+  TMP_DIR="$(mktemp -d "$VM_DIR/setup.XXXXXX")"
+  cleanup_setup() {
+    rm -rf "$TMP_DIR"
+  }
+  trap cleanup_setup EXIT INT TERM
+
+  if [ -f "$CACHED_IMG" ]; then
+    echo "[1/4] Reusing cached $DEBIAN_IMG_NAME..."
+    cp "$CACHED_IMG" "$TMP_DIR/base.qcow2"
+    echo "[2/4] Skipping download (already verified on cache)."
+  else
+    echo "[1/4] Downloading Debian 12 image and SHA512SUMS..."
+    curl -fsSL --retry 3 -o "$TMP_DIR/$DEBIAN_IMG_NAME" "$DEBIAN_BASE_URL/$DEBIAN_IMG_NAME"
+    curl -fsSL --retry 3 -o "$TMP_DIR/SHA512SUMS" "$DEBIAN_BASE_URL/SHA512SUMS"
+
+    echo "[2/4] Verifying SHA512 checksum..."
+    (cd "$TMP_DIR" && grep -F "  $DEBIAN_IMG_NAME" SHA512SUMS | sha512sum -c -)
+    mv -f "$TMP_DIR/$DEBIAN_IMG_NAME" "$CACHED_IMG"
+    cp "$CACHED_IMG" "$TMP_DIR/base.qcow2"
+  fi
+  qemu-img resize "$TMP_DIR/base.qcow2" 4G >/dev/null
+
+  cat >"$TMP_DIR/user-data" <<EOF
+#cloud-config
+hostname: local-agent-vm
+manage_etc_hosts: true
+disable_root: true
+ssh_pwauth: false
+output:
+  all: "| tee -a /var/log/cloud-init-output.log /dev/console"
+users:
+  - name: agent
+    uid: ${HOST_UID}
+    gecos: local-agent sandbox user
+    shell: /bin/bash
+    lock_passwd: true
+    sudo: false
+    ssh_authorized_keys:
+      - ${PUBKEY}
+write_files:
+  - path: /etc/systemd/journald.conf.d/size.conf
+    content: |
+      [Journal]
+      SystemMaxUse=32M
+      RuntimeMaxUse=32M
+  - path: /etc/modules-load.d/9p.conf
+    content: |
+      9p
+      9pnet_virtio
+  - path: /usr/local/sbin/la-provision.sh
+    permissions: "0755"
+    content: |
+      #!/bin/sh
+      set -eu
+      export DEBIAN_FRONTEND=noninteractive
+      echo "=== [la-setup] Installing packages ==="
+      apt-get update
+      apt-get install -y --no-install-recommends python3 git ripgrep bubblewrap curl ca-certificates python3-prompt-toolkit python3-rich python3-httpx
+      mkdir -p /workspace /workspace_ro /opt/local_agent
+      chown ${HOST_UID}:${HOST_GID} /workspace
+      grep -q 'workspace_ro' /etc/fstab || printf 'workspace /workspace 9p trans=virtio,version=9p2000.L,msize=1048576,nofail 0 0\nworkspace_ro /workspace_ro 9p trans=virtio,version=9p2000.L,msize=1048576,ro,nofail 0 0\nlocal_agent_src /opt/local_agent 9p trans=virtio,version=9p2000.L,msize=1048576,ro,nofail 0 0\n' >> /etc/fstab
+      apt-get clean
+      rm -rf /var/lib/apt/lists/* /var/cache/apt/archives/*
+      touch /etc/cloud/cloud-init.disabled
+      sync
+      echo "=== [la-setup] DONE — powering off ==="
+      systemctl poweroff || poweroff -f
+runcmd:
+  - [ sh, -c, "/usr/local/sbin/la-provision.sh > /dev/console 2>&1 || { echo '=== [la-setup] FAILED — see /var/log/cloud-init-output.log ===' > /dev/console; systemctl poweroff || poweroff -f; }" ]
+EOF
+  cat >"$TMP_DIR/meta-data" <<EOF
+instance-id: local-agent-base
+local-hostname: local-agent-vm
+EOF
+  cloud-localds "$TMP_DIR/seed.iso" "$TMP_DIR/user-data" "$TMP_DIR/meta-data"
+
+  echo "[3/4] Provisioning base image once (live output below, auto-powers off)..."
+  SETUP_LOG="$TMP_DIR/setup.log"
+  qemu-system-x86_64 \
+    -enable-kvm \
+    -cpu host \
+    -smp "$CPUS" \
+    -m 2048 \
+    -nographic \
+    -no-reboot \
+    -serial mon:stdio \
+    -drive "file=$TMP_DIR/base.qcow2,if=virtio,format=qcow2" \
+    -drive "file=$TMP_DIR/seed.iso,if=virtio,format=raw,readonly=on" \
+    -netdev user,id=net0 \
+    -device virtio-net-pci,netdev=net0 | tee "$SETUP_LOG"
+
+  if ! grep -q "=== \[la-setup\] DONE" "$SETUP_LOG"; then
+    echo "Error: provisioning did not complete cleanly (base.qcow2 NOT replaced)." >&2
+    exit 1
+  fi
+
+  echo "[4/4] Freezing read-only base image at $BASE_IMG..."
+  if [ -f "$BASE_IMG" ]; then
+    chmod 0644 "$BASE_IMG"
+  fi
+  mv -f "$TMP_DIR/base.qcow2" "$BASE_IMG"
+  chmod 0444 "$BASE_IMG"
+  rm -f "$CACHED_IMG"
+  echo "Done. Base image size:"
+  ls -lh "$BASE_IMG"
+  exit 0
+fi
+
+# ---------- Ephemeral VM Run ----------
+require_cmd qemu-system-x86_64
+require_cmd qemu-img
+require_cmd ssh
+require_cmd python3
+
+if [ ! -f "$BASE_IMG" ] || [ ! -f "$SSH_KEY" ]; then
+  echo "VM base image not found at $BASE_IMG. Run: $0 --setup" >&2
+  exit 1
+fi
+if [ ! -r /dev/kvm ] || [ ! -w /dev/kvm ]; then
+  echo "Error: /dev/kvm is not accessible. Check VT-x/AMD-V and kvm group membership." >&2
+  exit 1
+fi
+
+WS="$(realpath -m "$WS")"
+if [ "$WS" = "$HOME" ] || [ "$WS" = "/" ] || [ "$WS" = "/home" ] || [ "$WS" = "/etc" ] || \
+   [ "$WS" = "/usr" ] || [ "$WS" = "/var" ] || [ "$WS" = "/root" ] || [ "$WS" = "/boot" ] || \
+   [[ "$WS" == "$HOME/.ssh"* ]] || [[ "$WS" == "$HOME/.aws"* ]] || [[ "$WS" == "$HOME/.config"* ]] || \
+   [[ "$WS" == "$HOME/.gnupg"* ]] || [[ "$WS" == "$HOME/.kube"* ]]; then
+  echo "Refusing to mount sensitive workspace=$WS (cd into a specific project folder or pass --workspace DIR)." >&2
+  exit 1
+fi
+if [ ! -d "$WS" ]; then
+  echo "Workspace directory does not exist: $WS" >&2
+  exit 1
+fi
+
+IFS=$'\t' read -r LLM_SCHEME LLM_HOST LLM_PORT LLM_PATH < <(parse_llm_url)
+SSH_PORT="$(pick_free_port)"
+WS_HASH="$(printf '%s' "$WS" | sha256sum | cut -c1-16)"
+
+prune_stale_runs
+mkdir -p "$RUNS_DIR" "$PATCHES_DIR" "$HISTORY_DIR"
+chmod 0700 "$PATCHES_DIR" "$HISTORY_DIR"
+RUN_DIR="$(mktemp -d "$RUNS_DIR/run.XXXXXX")"
+OVERLAY="$RUN_DIR/overlay.qcow2"
+BASELINE_DIR="$RUN_DIR/a"
+AFTER_DIR="$RUN_DIR/b"
+PID_FILE="$RUN_DIR/qemu.pid"
+KNOWN_HOSTS="$RUN_DIR/known_hosts"
+SERIAL_LOG="$RUN_DIR/serial.log"
+LLM_SOCK="$RUN_DIR/llm.sock"
+QEMU_PID=""
+PROXY_PID=""
+KEEP_VM_DISK=0
+
+cleanup() {
+  local rc=$?
+  if [ -n "$PROXY_PID" ] && kill -0 "$PROXY_PID" 2>/dev/null; then
+    kill "$PROXY_PID" 2>/dev/null || true
+    wait "$PROXY_PID" 2>/dev/null || true
+  fi
+  if [ -n "$QEMU_PID" ] && kill -0 "$QEMU_PID" 2>/dev/null; then
+    kill "$QEMU_PID" 2>/dev/null || true
+    for _ in 1 2 3 4 5 6; do
+      kill -0 "$QEMU_PID" 2>/dev/null || break
+      sleep 0.5
+    done
+    kill -9 "$QEMU_PID" 2>/dev/null || true
+    wait "$QEMU_PID" 2>/dev/null || true
+  fi
+  if [ "$KEEP_VM_DISK" -eq 1 ]; then
+    touch "$RUN_DIR/KEEP" 2>/dev/null || true
+    echo "Kept VM overlay disk for recovery (protected from auto-prune): $OVERLAY" >&2
+  else
+    rm -rf "$RUN_DIR"
+  fi
+  exit "$rc"
+}
+trap cleanup EXIT INT TERM HUP
+
+# Start private Unix-socket LLM proxy on the laptop (keeps LOCAL_AGENT_API_KEY and TLS off the VM)
+python3 "$SCRIPT_DIR/vm_helpers.py" proxy --socket "$LLM_SOCK" --upstream "$LLM_URL" &
+PROXY_PID=$!
+for _ in $(seq 1 30); do
+  [ -S "$LLM_SOCK" ] && break
+  if ! kill -0 "$PROXY_PID" 2>/dev/null; then
+    echo "Error: LLM proxy exited unexpectedly." >&2
+    exit 1
+  fi
+  sleep 0.1
+done
+if [ ! -S "$LLM_SOCK" ]; then
+  echo "Error: timed out waiting for LLM proxy socket $LLM_SOCK" >&2
+  exit 1
+fi
+
+# Clean baseline snapshot taken on the host before VM starts (VM cannot alter this).
+# Excludes .git, .agent_state, and Python bytecode caches.
+TAR_EXCLUDES=(
+  --exclude='./.git' --exclude='.git'
+  --exclude='./.agent_state' --exclude='.agent_state'
+  --exclude='__pycache__' --exclude='*.pyc' --exclude='*.pyo'
+)
+mkdir -p "$BASELINE_DIR" "$AFTER_DIR"
+if ! tar -C "$WS" "${TAR_EXCLUDES[@]}" -cf - . \
+  | tar --no-same-owner --no-same-permissions -C "$BASELINE_DIR" -xf -; then
+  echo "Error: failed to create clean host baseline snapshot of $WS." >&2
+  exit 1
+fi
+
+qemu-img create -f qcow2 -b "$BASE_IMG" -F qcow2 "$OVERLAY" "$DISK_CAP" >/dev/null
+
+WS_VIRTFS="local,path=$WS,mount_tag=workspace_ro,security_model=none,readonly=on,id=fs_ws"
+GUEST_WS="/home/agent/ws_copy"
+COPY_SENTINEL="/home/agent/.ws_copy_ok"
+REMOTE_PREP="mountpoint -q /workspace_ro && rm -rf $GUEST_WS $COPY_SENTINEL && cp -a /workspace_ro $GUEST_WS && touch $COPY_SENTINEL && cd $GUEST_WS"
+
+qemu-system-x86_64 \
+  -enable-kvm \
+  -cpu host \
+  -smp "$CPUS" \
+  -m "$RAM_MB" \
+  -display none \
+  -serial "file:$SERIAL_LOG" \
+  -pidfile "$PID_FILE" \
+  -drive "file=$OVERLAY,if=virtio,format=qcow2,cache=writeback" \
+  -virtfs "$WS_VIRTFS" \
+  -virtfs "local,path=$REPO_DIR,mount_tag=local_agent_src,security_model=none,readonly=on,id=fs_src" \
+  -netdev "user,id=net0,restrict=on,hostfwd=tcp:127.0.0.1:${SSH_PORT}-:22" \
+  -device virtio-net-pci,netdev=net0 &
+QEMU_PID=$!
+
+# Wait for guest SSH to come up (typically ~3-8s with KVM)
+SSH_OPTS=(
+  -i "$SSH_KEY"
+  -o "StrictHostKeyChecking=accept-new"
+  -o "UserKnownHostsFile=$KNOWN_HOSTS"
+  -o "LogLevel=ERROR"
+  -o "ConnectTimeout=2"
+  -o "ServerAliveInterval=15"
+  -o "ServerAliveCountMax=3"
+  -p "$SSH_PORT"
+)
+
+ready=0
+for _ in $(seq 1 45); do
+  if ! kill -0 "$QEMU_PID" 2>/dev/null; then
+    echo "QEMU exited unexpectedly. Tail of serial log:" >&2
+    tail -n 30 "$SERIAL_LOG" >&2 || true
+    exit 1
+  fi
+  if ssh "${SSH_OPTS[@]}" agent@127.0.0.1 "true" 2>/dev/null; then
+    ready=1
+    break
+  fi
+  sleep 1
+done
+
+if [ "$ready" -ne 1 ]; then
+  echo "Timed out waiting for VM SSH. Tail of serial log:" >&2
+  tail -n 30 "$SERIAL_LOG" >&2 || true
+  exit 1
+fi
+
+REMOTE_ARGS=""
+for a in "${PASS_ARGS[@]}"; do
+  REMOTE_ARGS+=" $(printf '%q' "$a")"
+done
+GUEST_URL="http://127.0.0.1:8080/v1"
+
+REMOTE_TASK_ENV=""
+if [ -n "${LOCAL_AGENT_TASK:-}" ]; then
+  REMOTE_TASK_ENV="LOCAL_AGENT_TASK=$(printf '%q' "$LOCAL_AGENT_TASK") "
+fi
+
+# Keep the VM overlay disk on any abnormal exit (e.g. terminal closed / SIGHUP / killed)
+KEEP_VM_DISK=1
+set +e
+ssh -t "${SSH_OPTS[@]}" \
+  -R "127.0.0.1:8080:${LLM_SOCK}" \
+  agent@127.0.0.1 \
+  "${REMOTE_PREP} && ${REMOTE_TASK_ENV}LOCAL_AGENT_IN_VM=1 PYTHONPATH=/opt/local_agent/src python3 -m local_agent.cli --workspace $(printf '%q' "$GUEST_WS") --url $(printf '%q' "$GUEST_URL") --no-enable-docs --no-enable-browser${REMOTE_ARGS}"
+SSH_RC=$?
+set -e
+
+# Protect the export step from accidental Ctrl+C or SIGHUP losing work
+trap 'echo "Export in progress — keeping VM recovery disk." >&2; KEEP_VM_DISK=1' INT HUP
+
+echo ""
+echo "Exporting diff from VM against clean host baseline..."
+if ! kill -0 "$QEMU_PID" 2>/dev/null; then
+  echo "Error: VM exited before diff export." >&2
+  KEEP_VM_DISK=1
+  exit 1
+fi
+
+# Best-effort sanitized export of the latest session JSONL (never auto-loaded on host, excluded from SFT)
+LATEST_SESS="$(ssh "${SSH_OPTS[@]}" agent@127.0.0.1 "ls -1t $GUEST_WS/.agent_state/sessions/*.jsonl 2>/dev/null | head -n 1" 2>/dev/null || true)"
+if [ -n "$LATEST_SESS" ]; then
+  SESS_NAME="$(basename "$LATEST_SESS" | tr -c 'A-Za-z0-9._-' '_')"
+  SESS_OUT="$HISTORY_DIR/$WS_HASH/$SESS_NAME"
+  SESS_COUNT="$(ssh "${SSH_OPTS[@]}" agent@127.0.0.1 "test -f $(printf '%q' "$LATEST_SESS") && test ! -L $(printf '%q' "$LATEST_SESS") && head -c 2097153 -- $(printf '%q' "$LATEST_SESS")" 2>/dev/null | python3 "$SCRIPT_DIR/vm_helpers.py" sanitize-history --out "$SESS_OUT" 2>/dev/null || true)"
+  if [ -n "$SESS_COUNT" ] && [ "$SESS_COUNT" -gt 0 ] 2>/dev/null; then
+    echo "Saved sanitized VM chat history ($SESS_COUNT msgs, untrusted, never auto-loaded): $SESS_OUT"
+  fi
+fi
+
+# Refuse to diff/apply if the host share wasn't mounted or the initial copy failed
+if ! ssh "${SSH_OPTS[@]}" agent@127.0.0.1 "mountpoint -q /workspace_ro && test -f $COPY_SENTINEL && test -d $GUEST_WS"; then
+  echo "Error: host share not mounted or initial copy inside VM did not complete — refusing to diff/delete files." >&2
+  KEEP_VM_DISK=1
+  exit 1
+fi
+
+export_tar_ok=0
+if ssh "${SSH_OPTS[@]}" agent@127.0.0.1 \
+    "tar -C $GUEST_WS --exclude='./.git' --exclude='.git' --exclude='./.agent_state' --exclude='.agent_state' --exclude='__pycache__' --exclude='*.pyc' --exclude='*.pyo' -cf - ." \
+    | tar --no-same-owner --no-same-permissions -C "$AFTER_DIR" -xf -; then
+  export_tar_ok=1
+fi
+if [ "$export_tar_ok" -ne 1 ]; then
+  echo "Error: failed to export workspace copy from VM." >&2
+  KEEP_VM_DISK=1
+  exit 1
+fi
+
+# Hardened host-only git invocation that the VM cannot alter
+SAFE_GIT_ENV=(
+  env -i
+  PATH="/usr/bin:/bin"
+  GIT_CONFIG_NOSYSTEM=1
+  GIT_CONFIG_GLOBAL=/dev/null
+  GIT_ATTR_NOSYSTEM=1
+  GIT_PAGER=cat
+  GIT_TERMINAL_PROMPT=0
+  GIT_OPTIONAL_LOCKS=0
+  GIT_CEILING_DIRECTORIES="$(dirname "$WS")"
+)
+SAFE_GIT_ARGS=(
+  git
+  -c core.fsmonitor=false
+  -c core.hooksPath=/dev/null
+  -c core.attributesFile=/dev/null
+  -c core.pager=cat
+  -c core.editor=false
+  -c core.sshCommand=false
+  -c core.worktree=
+  -c extensions.worktreeConfig=false
+  -c diff.external=
+)
+
+WS_SLUG="$(basename "$WS" | tr -c 'A-Za-z0-9._-' '_')"
+RUN_STAMP="$(date +%Y%m%d_%H%M%S)"
+PATCH_FILE="$PATCHES_DIR/${RUN_STAMP}_${WS_SLUG}.patch"
+BIN_SAVE_DIR="$PATCHES_DIR/${RUN_STAMP}_${WS_SLUG}_binaries"
+RAW_PATCH="$RUN_DIR/raw.patch"
+
+set +e
+(cd "$RUN_DIR" && "${SAFE_GIT_ENV[@]}" "${SAFE_GIT_ARGS[@]}" \
+  diff --no-index --no-ext-diff --no-textconv --no-renames --src-prefix="" --dst-prefix="" -- a b) >"$RAW_PATCH"
+DIFF_RC=$?
+set -e
+
+if [ "$DIFF_RC" -ge 2 ]; then
+  echo "Error: git diff failed (exit $DIFF_RC)." >&2
+  KEEP_VM_DISK=1
+  exit 1
+fi
+
+if [ "$DIFF_RC" -eq 0 ] || [ ! -s "$RAW_PATCH" ]; then
+  echo "No file changes detected in VM workspace."
+  KEEP_VM_DISK=0
+  exit "$SSH_RC"
+fi
+
+# Strip binary diff stanzas in BINARY mode (preserves CRLF and non-UTF-8 bytes intact!)
+# and save changed/added binary files outside the project so nothing is silently lost.
+python3 - "$RAW_PATCH" "$PATCH_FILE" "$AFTER_DIR" "$BIN_SAVE_DIR" <<'EOF'
+import os, re, shutil, sys
+
+raw_path, out_path, after_dir, bin_dir = sys.argv[1:5]
+raw = open(raw_path, "rb").read()
+kept, skipped_bin = [], []
+cur = []
+cur_hdr = b""
+
+def _save_binary(hdr: bytes) -> str:
+    m = re.match(rb"^diff --git [ab]/(.*?) [ab]/(.*?)$", hdr.strip())
+    if not m:
+        return hdr.decode("utf-8", errors="replace").strip()
+    rel = m.group(2).decode("utf-8", errors="surrogateescape")
+    parts = rel.split("/")
+    if ".." in parts or rel.startswith("/") or any(p in (".git", ".agent_state") for p in parts):
+        return f"{rel} (skipped unsafe path)"
+    src = os.path.join(after_dir, rel)
+    if os.path.isfile(src) and not os.path.islink(src):
+        dst = os.path.join(bin_dir, rel)
+        os.makedirs(os.path.dirname(dst), exist_ok=True)
+        shutil.copy2(src, dst)
+        os.chmod(dst, 0o600)
+        return f"{rel} (saved)"
+    return f"{rel} (deleted in VM)"
+
+def flush():
+    if not cur:
+        return
+    block = b"".join(cur)
+    if b"\nBinary files " in block or block.startswith(b"Binary files "):
+        skipped_bin.append(_save_binary(cur_hdr))
+    else:
+        kept.append(block)
+
+for line in raw.splitlines(keepends=True):
+    if line.startswith(b"diff --git "):
+        flush()
+        cur = [line]
+        cur_hdr = line.strip()
+    else:
+        cur.append(line)
+flush()
+
+if skipped_bin:
+    if os.path.isdir(bin_dir):
+        os.chmod(bin_dir, 0o700)
+    print(f"Note: separated {len(skipped_bin)} binary file(s) from text patch (saved to {bin_dir}):", file=sys.stderr)
+    for item in skipped_bin[:20]:
+        print(f"  - {item}", file=sys.stderr)
+
+with open(out_path, "wb") as f:
+    f.writelines(kept)
+EOF
+
+if [ ! -s "$PATCH_FILE" ]; then
+  rm -f "$PATCH_FILE"
+  echo "Only binary file changes were detected (saved separately; nothing to apply as text patch)."
+  KEEP_VM_DISK=0
+  exit "$SSH_RC"
+fi
+
+chmod 0600 "$PATCH_FILE"
+echo "Saved plain-text diff to: $PATCH_FILE"
+
+show_clean_diff() {
+  local limit="${1:-0}"
+  python3 - "$PATCH_FILE" "$limit" <<'EOF'
+import re, sys
+raw = open(sys.argv[1], "rb").read().decode("utf-8", errors="replace")
+limit = int(sys.argv[2])
+clean = re.sub(r"\x1b(?:\][^\x07\x1b]*(?:\x07|\x1b\\)|\[[0-?]*[ -/]*[@-~]|[@-Z\\-_])|\x9d[^\x07\x9c]*(?:\x07|\x9c|\x1b\\)|\x9b[0-?]*[ -/]*[@-~]|[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f]", "", raw)
+lines = clean.splitlines()
+if limit > 0 and len(lines) > limit:
+    print("\n".join(lines[:limit]))
+    print(f"... ({len(lines) - limit} more lines — type 'v' to view the full diff before approving)")
+else:
+    print("\n".join(lines))
+EOF
+}
+
+echo "--- Diff preview (control characters stripped) ---"
+show_clean_diff 200
+echo "--- End preview ---"
+
+# Keep normal cleanup traps; patch is already safely on disk
+trap cleanup EXIT TERM HUP
+
+patch_is_safe() {
+  python3 - "$PATCH_FILE" <<'EOF'
+import re, sys
+raw = open(sys.argv[1], "rb").read()
+hdr_rx = re.compile(rb"^(?:---|\+\+\+|rename from|rename to|copy from|copy to)\s+(?:[ab]/)?([^\r\n]+)$", re.M)
+git_rx = re.compile(rb"^diff --git [ab]/(.*?) [ab]/(.*?)$", re.M)
+paths = []
+for m in hdr_rx.finditer(raw):
+    p = m.group(1).strip()
+    if p != b"/dev/null":
+        paths.append(p)
+for m in git_rx.finditer(raw):
+    paths.extend([m.group(1), m.group(2)])
+for raw_p in paths:
+    p = raw_p.decode("utf-8", errors="surrogateescape").strip('"')
+    parts = p.split("/")
+    if p.startswith("/") or ".." in parts or any(seg in (".git", ".agent_state") for seg in parts):
+        print(f"Refused unsafe path in patch: {p}", file=sys.stderr)
+        sys.exit(1)
+EOF
+}
+
+apply_patch_sandboxed() {
+  if ! command -v bwrap >/dev/null 2>&1; then
+    echo "Refused: bwrap is required to apply patches safely. Apply manually after reviewing $PATCH_FILE" >&2
+    return 1
+  fi
+  local empty_git="$RUN_DIR/empty_git"
+  mkdir -p "$empty_git"
+  local bargs=(
+    bwrap --die-with-parent --new-session --unshare-pid --unshare-net
+    --ro-bind /usr /usr --ro-bind /etc /etc
+    --symlink usr/lib /lib --symlink usr/lib64 /lib64
+    --symlink usr/bin /bin --symlink usr/sbin /sbin
+    --proc /proc --dev /dev --tmpfs /tmp
+    --bind "$WS" "$WS"
+    --ro-bind "$PATCH_FILE" /tmp/patch.diff
+  )
+  # Mask .git inside bwrap so git apply can never read .git/config or modify .git
+  if [ -d "$WS/.git" ]; then
+    bargs+=(--ro-bind "$empty_git" "$WS/.git")
+  fi
+  bargs+=(--chdir "$WS" -- "${SAFE_GIT_ENV[@]}" "${SAFE_GIT_ARGS[@]}" apply)
+  if ! "${bargs[@]}" --check /tmp/patch.diff; then
+    echo "Error: patch check failed — nothing applied. Patch kept at $PATCH_FILE" >&2
+    return 1
+  fi
+  if ! "${bargs[@]}" /tmp/patch.diff; then
+    echo "Error: patch apply failed. Patch kept at $PATCH_FILE" >&2
+    return 1
+  fi
+  return 0
+}
+
+while true; do
+  ans=""
+  read -r -p "Apply this patch to $WS? [y=apply / v=view full / n=keep patch only] " ans || ans="n"
+  case "$(printf '%s' "$ans" | tr '[:upper:]' '[:lower:]')" in
+    v|view)
+      show_clean_diff 0
+      ;;
+    y|yes)
+      if ! patch_is_safe; then
+        KEEP_VM_DISK=1
+        exit 1
+      fi
+      if ! apply_patch_sandboxed; then
+        KEEP_VM_DISK=1
+        exit 1
+      fi
+      echo "Applied patch to $WS (copy kept at $PATCH_FILE)."
+      KEEP_VM_DISK=0
+      break
+      ;;
+    *)
+      echo "Did not apply changes. Patch kept at $PATCH_FILE."
+      KEEP_VM_DISK=0
+      break
+      ;;
+  esac
+done
+exit "$SSH_RC"

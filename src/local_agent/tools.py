@@ -7,6 +7,7 @@ import os
 import re
 import shutil
 import signal
+import stat
 import subprocess
 import tempfile
 import threading
@@ -17,6 +18,7 @@ from .config import AgentConfig
 from .context import is_within_dir, safe_png_path, truncate_middle
 from .docs import DocsFetcher, web_search
 from .jobs import JobManager, safe_subprocess_env
+from .netbox import NetboxVM
 from .state import StateStore
 
 _BASH_STREAM_CAP_BYTES = 512 * 1024
@@ -127,7 +129,7 @@ def line_hash(line: str) -> str:
 def format_paged_lines(lines: list[str], start_line: int, hashline: bool = False) -> str:
     out = []
     for idx, line in enumerate(lines, start=start_line):
-        body = line.rstrip("\n")
+        body = line.rstrip("\r\n")
         if hashline:
             out.append(f"{idx:>5}#{line_hash(body)}| {body}")
         else:
@@ -135,15 +137,26 @@ def format_paged_lines(lines: list[str], start_line: int, hashline: bool = False
     return "\n".join(out)
 
 
-def _atomic_write(abs_path: str, content: str) -> None:
+def _atomic_write_bytes(abs_path: str, data: bytes) -> None:
     parent = os.path.dirname(abs_path) or "."
     os.makedirs(parent, exist_ok=True)
+    orig_mode: int | None = None
+    if os.path.exists(abs_path) and not os.path.islink(abs_path):
+        try:
+            orig_mode = stat.S_IMODE(os.stat(abs_path).st_mode)
+        except OSError:
+            orig_mode = None
+    if orig_mode is None:
+        um = os.umask(0o077)
+        os.umask(um)
+        orig_mode = 0o666 & ~um
     fd, tmp = tempfile.mkstemp(dir=parent, prefix=".la_tmp_")
     try:
-        with os.fdopen(fd, "w", encoding="utf-8") as f:
-            f.write(content)
+        with os.fdopen(fd, "wb") as f:
+            f.write(data)
             f.flush()
             os.fsync(f.fileno())
+        os.chmod(tmp, orig_mode)
         os.replace(tmp, abs_path)
     except Exception:
         try:
@@ -151,6 +164,10 @@ def _atomic_write(abs_path: str, content: str) -> None:
         except OSError:
             pass
         raise
+
+
+def _atomic_write(abs_path: str, content: str) -> None:
+    _atomic_write_bytes(abs_path, content.encode("utf-8"))
 
 
 def check_file_diagnostics(abs_path: str, content: str | None = None) -> tuple[bool, str]:
@@ -260,7 +277,7 @@ class LocalScreenProvider:
         return f"Error: unknown screen action '{act}'."
 
 
-def build_tool_schemas(config: AgentConfig) -> list[dict]:
+def build_tool_schemas(config: AgentConfig, netbox_available: bool = False) -> list[dict]:
     """OpenAI-compatible tool definitions."""
     if config.edit_mode == "hashline":
         edit_desc = (
@@ -381,13 +398,27 @@ def build_tool_schemas(config: AgentConfig) -> list[dict]:
             "type": "function",
             "function": {
                 "name": "ask_user",
-                "description": "Ask the user clarifying questions when intent, scope, or trade-offs are ambiguous.",
+                "description": (
+                    "Ask the user clarifying questions when intent, scope, or trade-offs are ambiguous. "
+                    "Prefer structured 'items' so each question is asked separately with numbered options."
+                ),
                 "parameters": {
                     "type": "object",
                     "properties": {
-                        "questions": {"type": "string", "description": "Concise question(s) for the user"},
+                        "items": {
+                            "type": "array",
+                            "description": "List of questions to ask one at a time, each with optional short choices",
+                            "items": {
+                                "type": "object",
+                                "properties": {
+                                    "question": {"type": "string"},
+                                    "options": {"type": "array", "items": {"type": "string"}},
+                                },
+                                "required": ["question"],
+                            },
+                        },
+                        "questions": {"type": "string", "description": "Fallback plain-text question(s)"},
                     },
-                    "required": ["questions"],
                 },
             },
         },
@@ -465,6 +496,29 @@ def build_tool_schemas(config: AgentConfig) -> list[dict]:
             },
         })
 
+    if config.enable_netbox_tool and netbox_available:
+        tools.append({
+            "type": "function",
+            "function": {
+                "name": "netbox",
+                "description": (
+                    "Run commands in a quarantined, internet-enabled throwaway VM with NO host workspace mounted. "
+                    "Prefer this for untrusted downloads, web fetches, or testing sketchy files. "
+                    "Use copy_out (user-confirmed) only when bringing a verified file into the workspace."
+                ),
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "action": {"type": "string", "enum": ["run", "status", "stop", "copy_out"]},
+                        "command": {"type": "string", "description": "Shell command to run inside the Netbox VM"},
+                        "remote_path": {"type": "string", "description": "File path inside the Netbox VM (for copy_out)"},
+                        "local_path": {"type": "string", "description": "Destination path inside workspace (for copy_out)"},
+                    },
+                    "required": ["action"],
+                },
+            },
+        })
+
     if config.enable_screen_tool:
         tools.append({
             "type": "function",
@@ -497,6 +551,7 @@ class ToolRuntime:
         jobs: JobManager | None = None,
         docs: DocsFetcher | None = None,
         browser: BrowserBackend | None = None,
+        netbox: NetboxVM | None = None,
     ):
         self.config = config
         self.state = state
@@ -505,9 +560,16 @@ class ToolRuntime:
             LocalScreenProvider() if config.enable_screen_tool else UnconfiguredScreenProvider()
         )
         self.explore_fn = explore_fn
-        self.jobs = jobs or JobManager(os.path.join(self.state.root, "jobs"), self.config.workspace)
-        self.docs = docs or DocsFetcher(os.path.join(self.state.root, "docs_cache"))
+        jobs_dir = os.path.join(self.state.root, "jobs")
+        docs_dir = os.path.join(self.state.root, "docs_cache")
+        for p in (jobs_dir, docs_dir):
+            if os.path.islink(p) or not is_within_dir(self.config.workspace, p):
+                raise PermissionError(f"Refusing to use symlinked/escaped runtime dir: {p}")
+        self.jobs = jobs or JobManager(jobs_dir, self.config.workspace)
+        self.docs = docs or DocsFetcher(docs_dir)
         self.browser: BrowserBackend = browser or PlaywrightBrowser(workspace=self.config.workspace)
+        self.netbox: NetboxVM = netbox or NetboxVM()
+        self.web_via_vm: bool = False
         self._last_edit_fingerprint: str | None = None
         self._noop_edit_streak: int = 0
         self._file_hashes: dict[str, str] = {}  # abs_path -> sha256 last seen/written by agent
@@ -518,14 +580,16 @@ class ToolRuntime:
     def _sha256_bytes(data: bytes) -> str:
         return hashlib.sha256(data).hexdigest()
 
-    def _record_file_hash(self, abs_path: str, content: str) -> None:
-        self._file_hashes[abs_path] = self._sha256_bytes(content.encode("utf-8"))
+    def _record_file_hash(self, abs_path: str, data: bytes | str) -> None:
+        raw = data if isinstance(data, bytes) else data.encode("utf-8")
+        self._file_hashes[abs_path] = self._sha256_bytes(raw)
 
-    def _check_external_change(self, abs_path: str, current_content: str) -> str | None:
+    def _check_external_change(self, abs_path: str, current_data: bytes | str) -> str | None:
         expected = self._file_hashes.get(abs_path)
         if expected is None:
             return None  # file not yet read in this session
-        actual = self._sha256_bytes(current_content.encode("utf-8"))
+        raw = current_data if isinstance(current_data, bytes) else current_data.encode("utf-8")
+        actual = self._sha256_bytes(raw)
         if actual != expected:
             return (
                 "Rejected: file changed externally since your last read_file. "
@@ -541,15 +605,15 @@ class ToolRuntime:
             raise PermissionError(f"Path escapes workspace: {path}")
         return resolved
 
-    def execute(self, name: str, args: dict, allow_outside: bool = False, allow_network: bool = False) -> str:
+    def execute(self, name: str, args: dict, allow_outside: bool = False, allow_network: bool = False, expected_sha256: str = "") -> str:
         self.last_diff = ""
         self.last_bash_net_blocked = False
         try:
-            return self._execute_inner(name, args, allow_outside=allow_outside, allow_network=allow_network)
+            return self._execute_inner(name, args, allow_outside=allow_outside, allow_network=allow_network, expected_sha256=expected_sha256)
         except PermissionError as e:
             return f"Error: {e}"
 
-    def _execute_inner(self, name: str, args: dict, allow_outside: bool = False, allow_network: bool = False) -> str:
+    def _execute_inner(self, name: str, args: dict, allow_outside: bool = False, allow_network: bool = False, expected_sha256: str = "") -> str:
         if name == "bash":
             return self._bash(args, allow_network=allow_network)
         if name == "job_status":
@@ -578,12 +642,23 @@ class ToolRuntime:
             src = str(args.get("source") or "").strip()
             q = str(args.get("query") or "")
             if src.startswith(("http://", "https://")):
+                if self.web_via_vm and self.netbox.available():
+                    raw = self.netbox.fetch_url(src)
+                    if q and not raw.startswith("Error:"):
+                        from .docs import _extract_matching_sections
+                        hdr, _, body = raw.partition("\n")
+                        return f"{hdr}\n{_extract_matching_sections(body, q, 4000)}"
+                    return raw
                 return self.docs.fetch_url(src, query=q)
             return self.docs.read_local_doc(self._resolve(src, allow_outside=allow_outside), query=q)
         if name == "browser":
             if not self.config.enable_browser_tool:
                 return "Error: browser tool is disabled (pass --enable-browser)."
             return self.browser.execute(str(args.get("action") or ""), args)
+        if name == "netbox":
+            if not self.config.enable_netbox_tool:
+                return "Error: netbox tool is disabled."
+            return self._netbox(args, allow_outside=allow_outside, expected_sha256=expected_sha256)
         if name == "screen":
             if not self.config.enable_screen_tool:
                 return "Error: screen tool is disabled (set enable_screen_tool=True)."
@@ -676,14 +751,14 @@ class ToolRuntime:
         try:
             with open(fp, "rb") as fb:
                 sample = fb.read(4096)
-            if b"\x00" in sample:
-                return f"Error: binary file (not displayed): {raw_path} ({os.path.getsize(fp)} bytes)"
-            with open(fp, encoding="utf-8", errors="replace") as f:
-                full_text = f.read()
+                if b"\x00" in sample:
+                    return f"Error: binary file (not displayed): {raw_path} ({os.path.getsize(fp)} bytes)"
+                raw_bytes = sample + fb.read()
+            full_text = raw_bytes.decode("utf-8", errors="replace")
             all_lines = full_text.splitlines(keepends=True)
         except OSError as e:
             return f"Error reading file: {e}"
-        self._record_file_hash(fp, full_text)
+        self._record_file_hash(fp, raw_bytes)
         self._last_edit_fingerprint = None
         self._noop_edit_streak = 0
         total = len(all_lines)
@@ -702,7 +777,7 @@ class ToolRuntime:
             return "Error: missing pattern."
         target = self._resolve(str(args.get("path") or "."), allow_outside=allow_outside)
         if shutil.which("rg"):
-            cmd = ["rg", "-n", "--no-heading", "--max-count", "5", "--max-columns", "160", "-m", "5", "--", pattern, target]
+            cmd = ["rg", "-n", "--no-follow", "--no-heading", "--max-count", "5", "--max-columns", "160", "-m", "5", "--", pattern, target]
             try:
                 res = subprocess.run(cmd, capture_output=True, text=True, timeout=15)
                 if res.returncode not in (0, 1):
@@ -711,8 +786,13 @@ class ToolRuntime:
                 if res.returncode == 1 or not res.stdout.strip():
                     return f"No matches for {pattern!r}."
                 lines = res.stdout.strip().splitlines()[: self.config.search_max_matches]
-                # Make paths relative to workspace for compactness
-                rel_lines = [ln.replace(self.config.workspace + os.sep, "") for ln in lines]
+                # Make paths relative to workspace for compactness without rewriting line text
+                ws_pfx = self.config.workspace + os.sep
+                ws_real_pfx = os.path.realpath(self.config.workspace) + os.sep
+                rel_lines = [
+                    ln.removeprefix(ws_pfx).removeprefix(ws_real_pfx)
+                    for ln in lines
+                ]
                 return "\n".join(rel_lines)
             except (OSError, subprocess.SubprocessError) as e:
                 return f"Search error: {e}"
@@ -732,6 +812,8 @@ class ToolRuntime:
                 for fn in fnames:
                     files.append(os.path.join(r, fn))
         for fp in files:
+            if os.path.islink(fp) or (not allow_outside and not is_within_dir(self.config.workspace, fp)):
+                continue
             try:
                 with open(fp, encoding="utf-8", errors="ignore") as f:
                     for lno, line in enumerate(f, 1):
@@ -772,12 +854,15 @@ class ToolRuntime:
         if loop_err:
             return loop_err
 
-        with open(fp, encoding="utf-8", errors="replace") as f:
-            old_content = f.read()
-
-        ext_err = self._check_external_change(fp, old_content)
+        with open(fp, "rb") as fb:
+            raw_bytes = fb.read()
+        ext_err = self._check_external_change(fp, raw_bytes)
         if ext_err:
             return ext_err
+        try:
+            old_content = raw_bytes.decode("utf-8")
+        except UnicodeDecodeError as e:
+            return f"Error: refusing to edit non-UTF-8 file '{raw_path}' ({e})."
 
         if self.config.edit_mode == "hashline":
             sa = self._parse_anchor(args.get("start_anchor", ""))
@@ -789,17 +874,24 @@ class ToolRuntime:
             e_ln, e_h = ea
             if s_ln < 1 or e_ln < s_ln or e_ln > len(lines):
                 return f"Error: anchor line range {s_ln}-{e_ln} out of bounds (file has {len(lines)} lines)."
-            if line_hash(lines[s_ln - 1]) != s_h or line_hash(lines[e_ln - 1]) != e_h:
+            if line_hash(lines[s_ln - 1].rstrip("\r\n")) != s_h or line_hash(lines[e_ln - 1].rstrip("\r\n")) != e_h:
                 return "Error: stale anchor hash — file changed since read_file. Re-read the file and retry."
+            eol = "\r\n" if lines[s_ln - 1].endswith("\r\n") else "\n"
             replacement = str(args.get("new_content", ""))
-            if replacement and not replacement.endswith("\n"):
-                replacement += "\n"
+            if eol == "\r\n" and "\r\n" not in replacement:
+                replacement = replacement.replace("\n", "\r\n")
+            if replacement and not replacement.endswith(eol):
+                replacement += eol
             new_content = "".join(lines[: s_ln - 1]) + replacement + "".join(lines[e_ln:])
         else:
             old_s = str(args.get("old_string", ""))
             new_s = str(args.get("new_string", ""))
             if not old_s:
                 return "Error: old_string cannot be empty."
+            if "\r\n" in old_content and "\r\n" not in old_s and old_s not in old_content:
+                old_s = old_s.replace("\n", "\r\n")
+                if "\r\n" not in new_s:
+                    new_s = new_s.replace("\n", "\r\n")
             cnt = old_content.count(old_s)
             if cnt == 0:
                 return "Error: old_string not found. Re-read the target lines with read_file and match whitespace exactly."
@@ -842,11 +934,12 @@ class ToolRuntime:
                     f"Rejected: '{raw_path}' already exists and has not been read in this session. "
                     "Call read_file first before overwriting it."
                 )
-            with open(fp, encoding="utf-8", errors="replace") as f:
-                old_content = f.read()
-            ext_err = self._check_external_change(fp, old_content)
+            with open(fp, "rb") as fb:
+                old_bytes = fb.read()
+            ext_err = self._check_external_change(fp, old_bytes)
             if ext_err:
                 return ext_err
+            old_content = old_bytes.decode("utf-8", errors="replace")
         else:
             old_content = ""
         self.state.backup_before_write(fp)
@@ -859,9 +952,75 @@ class ToolRuntime:
             _, diag = check_file_diagnostics(fp, None)
         return f"Wrote {raw_path} ({len(content)} chars)." + (f"\n\n{diag}" if diag else "")
 
+    def _netbox(self, args: dict, allow_outside: bool = False, expected_sha256: str = "") -> str:
+        act = str(args.get("action") or "status").strip()
+        if act == "status":
+            return self.netbox.status()
+        if act == "stop":
+            return self.netbox.stop()
+        if act == "run":
+            return self.netbox.run(
+                str(args.get("command") or ""),
+                timeout_s=self.config.bash_timeout_s,
+                max_output_chars=self.config.max_output_chars,
+            )
+        if act == "copy_out":
+            remote_path = str(args.get("remote_path") or "").strip()
+            local_path = str(args.get("local_path") or "").strip()
+            if not remote_path or not local_path:
+                return "Error: copy_out requires remote_path and local_path."
+            dest = self._resolve(local_path, allow_outside=allow_outside)
+            if os.path.islink(dest):
+                return f"Error: refusing to overwrite symlink '{local_path}'."
+            try:
+                if expected_sha256:
+                    data, digest = self.netbox.read_file_bytes(remote_path, expected_sha256=expected_sha256)
+                else:
+                    data, digest = self.netbox.read_file_bytes(remote_path)
+            except RuntimeError as e:
+                return f"Error: {e}"
+            self.state.backup_before_write(dest)
+            _atomic_write_bytes(dest, data)
+            self._record_file_hash(dest, data)
+            self.state.record_file_touched(dest)
+            return f"Copied '{remote_path}' from Netbox VM to '{local_path}' ({len(data)} bytes, sha256={digest})."
+        return f"Error: unknown netbox action '{act}'."
+
     def _ask_user(self, args: dict) -> str:
+        raw_items = args.get("items")
+        if isinstance(raw_items, list) and raw_items:
+            valid = [it for it in raw_items if isinstance(it, dict) and str(it.get("question") or "").strip()]
+            if valid:
+                total = len(valid)
+                answers: list[str] = []
+                for idx, it in enumerate(valid, 1):
+                    q_txt = str(it.get("question") or "").strip()
+                    opts = [str(o).strip() for o in (it.get("options") or []) if str(o).strip()]
+                    lines = [f"[{idx}/{total}] {q_txt}"]
+                    for o_i, opt in enumerate(opts, 1):
+                        lines.append(f"  {o_i}) {opt}")
+                    if opts:
+                        lines.append("  (enter number or type your own)")
+                    raw_ans = str(self.ask_fn("\n".join(lines)) or "").strip()
+                    resolved = raw_ans
+                    if opts and raw_ans.isdigit():
+                        pick = int(raw_ans)
+                        if 1 <= pick <= len(opts):
+                            resolved = opts[pick - 1]
+                    answers.append(f"Q{idx}: {q_txt}\nA{idx}: {resolved}")
+                return "User answered:\n" + "\n".join(answers)
+
         q = str(args.get("questions") or "").strip()
         if not q:
             return "Error: empty questions."
+        # Split multiple separate '?' paragraphs into individual prompts
+        blocks = [b.strip() for b in re.split(r"\n\s*\n", q) if b.strip()]
+        if len(blocks) >= 2 and all("?" in b for b in blocks):
+            total = len(blocks)
+            answers = []
+            for idx, blk in enumerate(blocks, 1):
+                raw_ans = str(self.ask_fn(f"[{idx}/{total}] {blk}") or "").strip()
+                answers.append(f"Q{idx}: {blk}\nA{idx}: {raw_ans}")
+            return "User answered:\n" + "\n".join(answers)
         ans = self.ask_fn(q)
         return f"User answered: {ans}"

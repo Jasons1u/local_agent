@@ -48,8 +48,25 @@ MUTATING_BASH_RX = re.compile(
     r"|>{1,2}\s*(?!&|/dev/null(?:\s|[;&|\n)]|$))\S",
     re.M,
 )
-_SENSITIVE_PARTS = (".git", ".agent_memory")
+_SENSITIVE_PARTS = (".git", ".agent_memory", ".ssh", ".aws", ".gnupg", ".docker", ".kube")
 _SENSITIVE_STATE_FILES = ("permissions.json", "guards.json")
+_SENSITIVE_BASENAMES = ("AGENTS.md", ".netrc", ".git-credentials")
+_SENSITIVE_BASH_PATH_RX = re.compile(
+    r"(?:\.git/(?:config|hooks(?:/|$|\s|['\"])|info/attributes)|"
+    r"\.agent_memory\b|"
+    r"\.agent_state/(?:permissions|guards)\.json|"
+    r"(?:^|[/\s'\"])AGENTS\.md\b)",
+    re.I,
+)
+_SENSITIVE_CREDS_RX = re.compile(
+    r"(?:~|\$HOME|/home/[^/\s'\"]+|/root)/?\.(?:ssh|aws|gnupg)\b|/etc/shadow\b",
+    re.I,
+)
+_BASH_WRITE_HINT_RX = re.compile(
+    r"(?:>{1,2}|\btee\b|\bsed\s+-[A-Za-z]*i|\bmv\b|\bcp\b|\brm\b|\bchmod\b|\bchown\b|\bln\b|"
+    r"\bpatch\b|\binstall\b|\btruncate\b|\bdd\b|\bpython3?\b|\bperl\b|\bruby\b|\bnode\b)",
+    re.I,
+)
 
 __all__ = [
     "GuardDecision",
@@ -67,17 +84,39 @@ class GuardDecision:
     pattern_key: str = ""
 
 
-def _is_sensitive_path(raw_path: str) -> bool:
-    norm = os.path.normpath(str(raw_path or "").replace("\\", "/"))
+def _is_sensitive_candidate(raw_path: str) -> bool:
+    norm = os.path.normpath(str(raw_path or "").strip().replace("\\", "/"))
     parts = [p for p in norm.split("/") if p and p != "."]
     if not parts:
         return False
     if any(p in _SENSITIVE_PARTS for p in parts):
         return True
-    if parts[-1] == "AGENTS.md":
+    if parts[-1] in _SENSITIVE_BASENAMES:
+        return True
+    if norm in ("/etc/shadow", "/etc/gshadow", "/proc/self/environ"):
+        return True
+    if ".config" in parts and "local_agent" in parts:
         return True
     if ".agent_state" in parts and parts[-1] in _SENSITIVE_STATE_FILES:
         return True
+    return False
+
+
+def _is_sensitive_path(raw_path: str, workspace: str | None = None) -> bool:
+    cleaned = str(raw_path or "").strip()
+    if _is_sensitive_candidate(cleaned):
+        return True
+    if workspace and cleaned:
+        expanded = os.path.expanduser(cleaned)
+        candidate = expanded if os.path.isabs(expanded) else os.path.join(workspace, expanded)
+        resolved = os.path.realpath(candidate)
+        if _is_sensitive_candidate(resolved):
+            return True
+        ws_real = os.path.realpath(workspace)
+        if is_within_dir(ws_real, resolved):
+            rel = os.path.relpath(resolved, ws_real)
+            if _is_sensitive_candidate(rel):
+                return True
     return False
 
 
@@ -125,24 +164,32 @@ def check_tool_call_all(
     allowed_patterns: set[str] | None = None,
     custom_confirm_patterns: dict[str, str] | None = None,
     workspace: str | None = None,
+    auto_outside: bool = False,
 ) -> list[GuardDecision]:
     allowed = allowed_patterns or set()
     outside = _is_outside_workspace(tool_name, args, workspace)
 
     # 1. Plan mode: strictly read-only
     if mode == "plan":
+        act = str(args.get("action") or "").strip()
         if tool_name in ("edit_file", "write_file"):
             return [GuardDecision("block", f"Blocked '{tool_name}' in PLAN mode. Switch to /build before modifying files.")]
-        if tool_name == "screen" and args.get("action") in ("click", "type", "key", "drag"):
+        if tool_name == "screen" and act in ("click", "type", "key", "drag"):
             return [GuardDecision("block", "Blocked screen input action in PLAN mode.")]
-        if tool_name == "job_status" and args.get("action") == "kill":
+        if tool_name == "job_status" and act == "kill":
             return [GuardDecision("block", "Blocked killing a background job in PLAN mode.")]
-        if tool_name == "browser" and args.get("action") in ("click", "type", "screenshot"):
-            return [GuardDecision("block", f"Blocked browser '{args.get('action')}' action in PLAN mode.")]
+        if tool_name == "browser" and act in ("click", "type", "screenshot"):
+            return [GuardDecision("block", f"Blocked browser '{act}' action in PLAN mode.")]
+        if tool_name == "browser" and act == "open":
+            return [GuardDecision("confirm", f"Outbound browser navigation in PLAN mode: {str(args.get('url') or '').strip()}", pattern_key="")]
+        if tool_name == "netbox" and act == "copy_out":
+            return [GuardDecision("block", "Blocked netbox 'copy_out' in PLAN mode. Switch to /build to copy files into workspace.")]
+        if tool_name == "netbox" and act == "run":
+            return [GuardDecision("confirm", f"Outbound command in quarantined Netbox VM (PLAN mode): {str(args.get('command') or '').strip()}", pattern_key="")]
         if tool_name == "lookup_docs" and str(args.get("source") or "").strip().startswith(("http://", "https://")):
-            return [GuardDecision("confirm", f"Outbound doc fetch in PLAN mode: {str(args.get('source'))[:120]}", pattern_key="")]
+            return [GuardDecision("confirm", f"Outbound doc fetch in PLAN mode: {str(args.get('source'))}", pattern_key="")]
         if tool_name == "web_search":
-            return [GuardDecision("confirm", f"Outbound web search in PLAN mode: {str(args.get('query') or '')[:120]}", pattern_key="")]
+            return [GuardDecision("confirm", f"Outbound web search in PLAN mode: {str(args.get('query') or '')}", pattern_key="")]
         if tool_name == "bash":
             cmd = str(args.get("command") or "")
             pipelines, _ = parse_shell_pipelines(cmd)
@@ -164,24 +211,49 @@ def check_tool_call_all(
                 )]
 
     if outside is not None:
-        return [GuardDecision(
-            "confirm",
-            f"Access path outside workspace ({tool_name}): '{outside}' — confirm once before proceeding",
-            pattern_key="outside_workspace_once",
-        )]
+        if _is_sensitive_path(outside, workspace=workspace):
+            return [GuardDecision(
+                "confirm",
+                f"Sensitive path outside workspace ({tool_name}): '{outside}' — confirm once before proceeding",
+                pattern_key="",
+            )]
+        if not (auto_outside or mode == "auto"):
+            return [GuardDecision(
+                "confirm",
+                f"Access path outside workspace ({tool_name}): '{outside}' — confirm once before proceeding",
+                pattern_key="outside_workspace_once",
+            )]
 
     if tool_name in ("edit_file", "write_file"):
         target = str(args.get("path") or "")
-        if _is_sensitive_path(target):
+        if _is_sensitive_path(target, workspace=workspace):
             return [GuardDecision(
                 "confirm",
-                f"Modifying sensitive file '{target}' — confirm once before proceeding",
+                f"Modifying sensitive file '{target.strip()}' — confirm once before proceeding",
                 pattern_key="",
             )]
         return [GuardDecision("allow")]
 
+    if tool_name == "netbox":
+        act = str(args.get("action") or "status").strip()
+        if act == "copy_out":
+            rp = str(args.get("remote_path") or "").strip()
+            lp = str(args.get("local_path") or "").strip()
+            note = " (SENSITIVE PATH)" if lp and _is_sensitive_path(lp, workspace=workspace) else ""
+            return [GuardDecision(
+                "confirm",
+                f"Copy file from quarantined Netbox VM into workspace{note}: '{rp}' -> '{lp}'",
+                pattern_key="",
+            )]
+        return [GuardDecision("allow")]
+
+    if tool_name == "lookup_docs" and str(args.get("source") or "").strip().startswith(("http://", "https://")):
+        return [GuardDecision("confirm", f"Outbound doc fetch: {str(args.get('source') or '').strip()}", pattern_key="")]
+
     if tool_name == "browser":
-        act = str(args.get("action") or "")
+        act = str(args.get("action") or "").strip()
+        if act == "open":
+            return [GuardDecision("confirm", f"Outbound browser navigation: {str(args.get('url') or '').strip()}", pattern_key="")]
         if act in ("click", "type"):
             key = f"browser_{act}"
             if key not in allowed:
@@ -224,28 +296,36 @@ def check_tool_call_all(
         for seg in pipe:
             base, rest = unwrap_command(seg)
             if base == "rm" and (has_short_flag(rest, "rf") or "--recursive" in rest or "--force" in rest):
-                _add_confirm("rm_destructive", f"Potentially destructive rm command: {cmd[:140]}")
+                _add_confirm("rm_destructive", f"Potentially destructive rm command: {cmd}")
+            if base == "find" and "-delete" in rest:
+                _add_confirm("find_delete", f"Deleting files with find -delete: {cmd}")
             if base in ("sudo", "doas"):
-                _add_confirm("sudo_exec", f"Privileged command via {base}: {cmd[:140]}")
+                _add_confirm("sudo_exec", f"Privileged command via {base}: {cmd}")
             if base == "chmod" and is_chmod_exec(rest):
-                _add_confirm("chmod_exec", f"Marking a file executable with chmod: {cmd[:140]}")
+                _add_confirm("chmod_exec", f"Marking a file executable with chmod: {cmd}")
             if prev_base in ("curl", "wget") and base in INTERPRETERS:
-                _add_confirm("pipe_to_shell", f"Piping network download directly into a shell or interpreter: {cmd[:140]}")
+                _add_confirm("pipe_to_shell", f"Piping network download directly into a shell or interpreter: {cmd}")
             if base == "git":
                 sub, srest = git_subcommand(rest)
                 reason = is_git_destructive(sub, srest)
                 if reason:
-                    _add_confirm("git_destructive", f"{reason}: {cmd[:140]}")
+                    _add_confirm("git_destructive", f"{reason}: {cmd}")
+                elif sub == "config" and not any(t in ("--get", "--get-all", "--get-regexp", "--list", "-l") for t in srest):
+                    _add_confirm("", f"Modifying git config: {cmd}")
             if is_network_upload(base, rest):
-                _add_confirm("network_upload", f"Sending data via {base}: {cmd[:140]}")
+                _add_confirm("network_upload", f"Sending data via {base}: {cmd}")
             prev_base = base
 
     # 3b. Regex fallback (catches malformed quotes / edge cases shlex can't tokenize)
     if DANGEROUS_RM_RX.search(cmd):
-        _add_confirm("rm_destructive", f"Potentially destructive rm command: {cmd[:140]}")
+        _add_confirm("rm_destructive", f"Potentially destructive rm command: {cmd}")
     for key, (rx, label) in BUILTIN_CONFIRM_PATTERNS.items():
         if rx.search(cmd):
-            _add_confirm(key, f"{label}: {cmd[:140]}")
+            _add_confirm(key, f"{label}: {cmd}")
+    if _SENSITIVE_BASH_PATH_RX.search(cmd) and _BASH_WRITE_HINT_RX.search(cmd):
+        _add_confirm("", f"Modifying sensitive file via bash: {cmd}")
+    if _SENSITIVE_CREDS_RX.search(cmd):
+        _add_confirm("sensitive_credentials", f"Accessing sensitive credential path: {cmd}")
 
     # 4. User-defined private confirmation patterns (loaded outside git)
     for key, regex in (custom_confirm_patterns or {}).items():
@@ -253,7 +333,7 @@ def check_tool_call_all(
             continue
         try:
             if re.search(regex, cmd, re.I | re.M):
-                _add_confirm(key, f"Command matched guard '{key}' — confirm before running: {cmd[:140]}")
+                _add_confirm(key, f"Command matched guard '{key}' — confirm before running: {cmd}")
         except re.error:
             continue
 
@@ -267,6 +347,7 @@ def check_tool_call(
     allowed_patterns: set[str] | None = None,
     custom_confirm_patterns: dict[str, str] | None = None,
     workspace: str | None = None,
+    auto_outside: bool = False,
 ) -> GuardDecision:
     return check_tool_call_all(
         tool_name,
@@ -275,4 +356,5 @@ def check_tool_call(
         allowed_patterns=allowed_patterns,
         custom_confirm_patterns=custom_confirm_patterns,
         workspace=workspace,
+        auto_outside=auto_outside,
     )[0]

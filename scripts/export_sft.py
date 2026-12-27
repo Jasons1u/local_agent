@@ -20,6 +20,8 @@ def load_clean_session_messages(path: str, keep_system: bool = False) -> list[di
             except ValueError:
                 continue
             meta = rec.get("meta") or {}
+            if meta.get("source") == "vm_untrusted":
+                return []  # never mix untrusted VM logs into SFT training data
             if meta.get("event") in _SKIP_EVENTS:
                 continue
             msg = rec.get("message")
@@ -31,7 +33,33 @@ def load_clean_session_messages(path: str, keep_system: bool = False) -> list[di
             if role == "assistant" and not (msg.get("content") or msg.get("tool_calls")):
                 continue
             msgs.append(msg)
-    return msgs
+    # Drop assistant tool_calls turns that lack matching tool responses (e.g., after skipped cancelled calls)
+    cleaned: list[dict] = []
+    i = 0
+    while i < len(msgs):
+        m = msgs[i]
+        tcs = m.get("tool_calls") if m.get("role") == "assistant" else None
+        if tcs:
+            expected = {tc.get("id") for tc in tcs if isinstance(tc, dict) and tc.get("id")}
+            j = i + 1
+            answered: set[str] = set()
+            while j < len(msgs) and msgs[j].get("role") == "tool":
+                cid = msgs[j].get("tool_call_id")
+                if cid:
+                    answered.add(cid)
+                j += 1
+            if expected and not expected.issubset(answered):
+                i = j
+                continue
+            cleaned.extend(msgs[i:j])
+            i = j
+            continue
+        if m.get("role") == "tool":
+            i += 1
+            continue
+        cleaned.append(m)
+        i += 1
+    return cleaned
 
 
 def export_sft_jsonl(sessions_dir: str, out_path: str, min_turns: int = 1, keep_system: bool = False) -> dict:
