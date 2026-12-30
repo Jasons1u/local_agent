@@ -1,0 +1,41 @@
+services:
+  searxng:
+    image: searxng/searxng:2026.12.26-34c191342
+    container_name: voice-stack-searxng
+    network_mode: host
+    restart: unless-stopped
+    environment:
+      GRANIAN_HOST: "127.0.0.1"
+      SEARXNG_PORT: "8888"
+      SEARXNG_SECRET: "${SEARXNG_SECRET}"
+    volumes:
+      - ./searxng/settings.yml:/etc/searxng/settings.yml:ro
+
+  open-webui:
+    image: ghcr.io/open-webui/open-webui:v0.14.3
+    container_name: voice-stack-open-webui
+    network_mode: host
+    restart: unless-stopped
+    depends_on:
+      - searxng
+    environment:
+      HOST: "127.0.0.1"
+      PORT: "3000"
+      WEBUI_SECRET_KEY: "${WEBUI_SECRET_KEY}"
+      OPENAI_API_BASE_URL: "http://127.0.0.1:8080/v1"
+      OPENAI_API_KEY: "local"
+      ENABLE_OLLAMA_API: "false"
+      ENABLE_TITLE_GENERATION: "false"
+      ENABLE_TAGS_GENERATION: "false"
+      ENABLE_FOLLOW_UP_GENERATION: "false"
+      WHISPER_MODEL: "base"
+      WHISPER_COMPUTE_TYPE: "int8"
+      WHISPER_VAD_FILTER: "true"
+      WEB_SEARCH_ENGINE: "searxng"
+      SEARXNG_QUERY_URL: "http://127.0.0.1:8888/search?q=<query>"
+      WEB_SEARCH_RESULT_COUNT: "3"
+    volumes:
+      - open-webui-data:/app/backend/data
+
+volumes:
+  open-webui-data:

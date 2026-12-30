@@ -1,0 +1,11 @@
+use_default_settings: true
+
+server:
+  bind_address: "127.0.0.1"
+  port: 8888
+  limiter: false
+
+search:
+  formats:
+    - html
+    - json

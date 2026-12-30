@@ -1,0 +1,229 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+  <title>Local Voice</title>
+  <style>
+    :root { color-scheme: dark; --bg:#0c1015; --card:#151b23; --border:#26303d; --text:#e6edf3; --muted:#8b949e; }
+    * { box-sizing: border-box; }
+    body { margin:0; min-height:100dvh; font-family:system-ui,-apple-system,sans-serif; background:var(--bg); color:var(--text); display:flex; flex-direction:column; align-items:center; padding:18px 16px 28px; gap:16px; }
+    header, .stage, #log { width:100%; max-width:520px; }
+    header { display:flex; justify-content:space-between; align-items:center; gap:10px; }
+    h1 { font-size:1.05rem; margin:0; }
+    select, button { font:inherit; color:var(--text); background:var(--card); border:1px solid var(--border); border-radius:10px; padding:8px 12px; cursor:pointer; }
+    button:active { transform:scale(0.98); }
+    .stage { display:flex; flex-direction:column; align-items:center; gap:12px; padding:20px 16px; background:var(--card); border:1px solid var(--border); border-radius:20px; }
+    #orb { width:148px; height:148px; border-radius:50%; border:none; background:radial-gradient(circle at 35% 35%,#2a3441,#141a22); box-shadow:0 0 0 2px var(--border); transition:transform .08s,box-shadow .15s,background .2s; font-weight:600; font-size:.95rem; touch-action:manipulation; }
+    #orb.listening { background:radial-gradient(circle at 35% 35%,#2f6eb5,#12263d); box-shadow:0 0 28px rgba(88,166,255,.45),0 0 0 2px #58a6ff; }
+    #orb.speaking  { background:radial-gradient(circle at 35% 35%,#7c4dff,#221647); box-shadow:0 0 28px rgba(163,113,247,.5),0 0 0 2px #a371f7; }
+    #orb.thinking  { background:radial-gradient(circle at 35% 35%,#2c8f7d,#112a25); box-shadow:0 0 24px rgba(63,185,160,.4),0 0 0 2px #3fb9a0; }
+    .meta { font-size:.82rem; color:var(--muted); min-height:1.1em; font-variant-numeric:tabular-nums; text-align:center; }
+    .controls { display:flex; gap:10px; flex-wrap:wrap; justify-content:center; align-items:center; }
+    label { font-size:.78rem; color:var(--muted); display:flex; align-items:center; gap:6px; }
+    #log { flex:1; overflow-y:auto; display:flex; flex-direction:column; gap:10px; }
+    .msg { padding:10px 13px; border-radius:14px; line-height:1.4; font-size:.95rem; max-width:90%; white-space:pre-wrap; }
+    .msg.user { align-self:flex-end; background:#1d3550; }
+    .msg.assistant { align-self:flex-start; background:var(--card); border:1px solid var(--border); }
+    .msg.err { align-self:center; color:#f85149; font-size:.85rem; }
+  </style>
+</head>
+<body>
+  <header>
+    <h1>Local Voice</h1>
+    <div style="display:flex;gap:8px;"><select id="voice" aria-label="Voice"></select><button id="reset">Reset</button></div>
+  </header>
+  <section class="stage">
+    <button id="orb">Tap to Start</button>
+    <div id="status" class="meta">Disconnected</div>
+    <div id="metrics" class="meta"></div>
+    <div id="micDebug" class="meta" style="font-size:.74rem;"></div>
+    <div class="controls">
+      <button id="mute" disabled>Mute Mic</button>
+      <button id="stopSpeak" disabled>Interrupt</button>
+      <label>Barge-in <input id="bargeThresh" type="range" min="0.004" max="0.08" step="0.002" value="0.014" style="width:92px;"></label>
+    </div>
+  </section>
+  <main id="log"></main>
+
+  <script>
+    const $ = (id) => document.getElementById(id);
+    const [orb, statusEl, metricsEl, micDebugEl, bargeSlider, voiceSel, resetBtn, muteBtn, stopBtn, logEl] =
+      ['orb','status','metrics','micDebug','bargeThresh','voice','reset','mute','stopSpeak','log'].map($);
+
+    const TARGET_SR = 16000, PLAY_SR = 24000, SILENCE_MS = 900, MIN_SPEECH_MS = 200;
+    let ws, audioCtx, micStream, procNode, currentTurnNode;
+    let running = false, muted = false, activeTurnId = 0, scheduled = [], nextPlayTime = 0, speaking = false;
+    let noiseFloor = 0.006, inSpeech = false, speechStart = 0, lastVoice = 0, preRoll = [], rPos = 0, prevSample = 0, bargeFrames = 0;
+
+    function setVisual(mode, label) {
+      orb.className = mode || '';
+      statusEl.textContent = label;
+      const labels = { speaking: 'Speaking', thinking: 'Thinking', listening: muted ? 'Muted' : 'Listening' };
+      orb.textContent = running ? (labels[mode] || 'Active') : 'Tap to Start';
+    }
+
+    function addMsg(cls, text) {
+      const div = Object.assign(document.createElement('div'), { className: 'msg ' + cls, textContent: text });
+      logEl.appendChild(div);
+      logEl.scrollTop = logEl.scrollHeight;
+      return div;
+    }
+
+    function stopPlayback() {
+      scheduled.forEach(s => { try { s.stop(); } catch (_) {} });
+      scheduled = [];
+      nextPlayTime = audioCtx ? audioCtx.currentTime : 0;
+      speaking = false;
+      stopBtn.disabled = true;
+    }
+
+    function interruptTurn() {
+      activeTurnId += 1;
+      stopPlayback();
+      if (ws?.readyState === WebSocket.OPEN) ws.send(JSON.stringify({ type: 'interrupt' }));
+      if (running) setVisual('listening', muted ? 'Mic muted' : 'Listening…');
+    }
+
+    function playPcm(tid, bytes) {
+      if (tid !== activeTurnId || !audioCtx) return;
+      const i16 = new Int16Array(bytes);
+      if (!i16.length) return;
+      const buf = audioCtx.createBuffer(1, i16.length, PLAY_SR);
+      const ch = buf.getChannelData(0);
+      for (let i = 0; i < i16.length; i++) ch[i] = i16[i] / 32768;
+      const src = audioCtx.createBufferSource();
+      src.buffer = buf;
+      src.connect(audioCtx.destination);
+      nextPlayTime = Math.max(nextPlayTime, audioCtx.currentTime + 0.04);
+      src.start(nextPlayTime);
+      nextPlayTime += buf.duration;
+      scheduled.push(src);
+      speaking = true;
+      stopBtn.disabled = false;
+      setVisual('speaking', 'Speaking (talk to interrupt)');
+      src.onended = () => {
+        scheduled = scheduled.filter(x => x !== src);
+        if (!scheduled.length && speaking) {
+          speaking = false;
+          stopBtn.disabled = true;
+          if (running) setVisual('listening', muted ? 'Mic muted' : 'Listening…');
+        }
+      };
+    }
+
+    function resample16k(input, inRate) {
+      const len = input.length;
+      if (!len) return new Int16Array(0);
+      const clampI16 = v => { const c = Math.max(-1, Math.min(1, v)); return c < 0 ? c * 32768 : c * 32767; };
+      if (inRate === TARGET_SR) return Int16Array.from(input, clampI16);
+      const step = inRate / TARGET_SR, out = [];
+      let pos = rPos;
+      while (pos < len) {
+        const i = Math.floor(pos), frac = pos - i;
+        const s0 = i === 0 ? prevSample : input[i - 1];
+        out.push(clampI16(s0 + (input[i] - s0) * frac));
+        pos += step;
+      }
+      rPos = pos - len;
+      prevSample = input[len - 1];
+      return Int16Array.from(out);
+    }
+
+    function onMicFrame(buf, inRate) {
+      if (!running || muted || ws?.readyState !== WebSocket.OPEN) return;
+      let sq = 0;
+      for (let i = 0; i < buf.length; i++) sq += buf[i] * buf[i];
+      const rms = Math.sqrt(sq / buf.length), now = performance.now();
+      const thr = speaking ? Math.max(parseFloat(bargeSlider.value) || 0.014, noiseFloor * 2.5) : Math.max(0.010, noiseFloor * 2.4);
+      micDebugEl.textContent = `mic ${rms.toFixed(3)} · noise ${noiseFloor.toFixed(3)} · thr ${thr.toFixed(3)}`;
+      orb.style.transform = `scale(${Math.min(1.16, 1 + rms * 2.2).toFixed(3)})`;
+      const pcm = resample16k(buf, inRate);
+
+      if (rms >= thr) {
+        if (!inSpeech) {
+          if (speaking) {
+            preRoll.push(pcm); if (preRoll.length > 10) preRoll.shift();
+            if (++bargeFrames < 2) return;
+            interruptTurn();
+          }
+          bargeFrames = 0;
+          inSpeech = true;
+          speechStart = now;
+          preRoll.forEach(p => ws.send(p.buffer));
+          preRoll = [];
+        }
+        lastVoice = now;
+        ws.send(pcm.buffer);
+      } else if (inSpeech) {
+        bargeFrames = 0;
+        ws.send(pcm.buffer);
+        if (now - lastVoice >= SILENCE_MS) {
+          inSpeech = false;
+          const ok = now - speechStart >= MIN_SPEECH_MS;
+          if (ok) setVisual('thinking', 'Thinking…');
+          ws.send(JSON.stringify({ type: ok ? 'end_of_speech' : 'interrupt' }));
+        }
+      } else {
+        bargeFrames = 0;
+        if (!speaking) noiseFloor = noiseFloor * 0.96 + rms * 0.04;
+        preRoll.push(pcm); if (preRoll.length > 10) preRoll.shift();
+      }
+    }
+
+    async function start() {
+      audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+      await audioCtx.resume();
+      micStream = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation:true, noiseSuppression:true, autoGainControl:true } });
+      ws = new WebSocket(`${location.protocol === 'https:' ? 'wss:' : 'ws:'}//${location.host}/ws`);
+      ws.binaryType = 'arraybuffer';
+      ws.onopen = () => { running = true; muteBtn.disabled = false; setVisual('listening', 'Listening…'); };
+      ws.onclose = stop;
+      ws.onmessage = (ev) => {
+        if (ev.data instanceof ArrayBuffer) {
+          if (ev.data.byteLength > 4) playPcm(new DataView(ev.data).getUint32(0, true), ev.data.slice(4));
+          return;
+        }
+        const m = JSON.parse(ev.data);
+        if (m.type === 'ready') {
+          voiceSel.innerHTML = m.voices.map(v => `<option value="${v}"${v===m.voice?' selected':''}>${v[0].toUpperCase()+v.slice(1)}</option>`).join('');
+        } else if (m.type === 'turn_start') {
+          activeTurnId = m.turn_id; currentTurnNode = null;
+        } else if (m.type === 'user_transcript') {
+          addMsg('user', m.text);
+        } else if (m.type === 'assistant_delta' && m.turn_id === activeTurnId) {
+          (currentTurnNode ||= addMsg('assistant', '')).textContent += m.text;
+          logEl.scrollTop = logEl.scrollHeight;
+        } else if (m.type === 'metrics') {
+          metricsEl.textContent = `STT ${m.stt_ms}ms · LLM ${m.llm_ttft_ms ?? '-'}ms · TTS ${m.tts_ttfa_ms ?? '-'}ms · Total ${m.total_ms}ms`;
+        } else if (m.type === 'config_ok') {
+          statusEl.textContent = `Voice: ${m.voice}`;
+        } else if (m.type === 'turn_end' && !speaking && running) {
+          setVisual('listening', muted ? 'Mic muted' : 'Listening…');
+        } else if (m.type === 'error') {
+          addMsg('err', m.message);
+        }
+      };
+      const src = audioCtx.createMediaStreamSource(micStream);
+      procNode = audioCtx.createScriptProcessor(2048, 1, 1);
+      procNode.onaudioprocess = e => onMicFrame(e.inputBuffer.getChannelData(0), audioCtx.sampleRate);
+      const muteGain = audioCtx.createGain(); muteGain.gain.value = 0;
+      src.connect(procNode); procNode.connect(muteGain); muteGain.connect(audioCtx.destination);
+    }
+
+    function stop() {
+      running = inSpeech = false; bargeFrames = rPos = prevSample = 0; orb.style.transform = '';
+      stopPlayback(); muteBtn.disabled = true;
+      procNode?.disconnect(); micStream?.getTracks().forEach(t => t.stop()); ws?.close(); audioCtx?.close();
+      procNode = micStream = ws = audioCtx = null;
+      setVisual('', 'Disconnected');
+    }
+
+    orb.onclick = () => running ? stop() : start().catch(e => addMsg('err', 'Mic error: ' + e.message));
+    muteBtn.onclick = () => { muted = !muted; muteBtn.textContent = muted ? 'Unmute Mic' : 'Mute Mic'; if (running && !speaking) setVisual('listening', muted ? 'Mic muted' : 'Listening…'); };
+    stopBtn.onclick = interruptTurn;
+    voiceSel.onchange = () => { if (speaking) interruptTurn(); if (ws?.readyState === WebSocket.OPEN) ws.send(JSON.stringify({ type:'config', voice:voiceSel.value })); };
+    resetBtn.onclick = () => { interruptTurn(); logEl.innerHTML = metricsEl.textContent = ''; if (ws?.readyState === WebSocket.OPEN) ws.send(JSON.stringify({ type:'reset' })); };
+  </script>
+</body>
+</html>
